@@ -104,6 +104,9 @@ $nestEnv = Read-EnvFile (Join-Path $root 'NestJS\.env')
 $jwtSecret = $nestEnv['JWT_SECRET']
 $serviceKey = $nestEnv['NESTJS_SERVICE_KEY']
 $modelName = $nestEnv['MODEL_NAME']
+# 渠道真实密钥只存放在 model-gateway/.env(被 .gitignore 忽略),
+# 历史上曾明文提交进 git 已泄露,严禁再写回任何被跟踪文件
+$gwEnv = Read-EnvFile (Join-Path $root 'model-gateway\.env')
 
 $mvn = 'D:\maven\apache-maven-3.9.16\bin\mvn.cmd'
 
@@ -131,10 +134,10 @@ $env:DB_DATABASE = $nestEnv['DB_DATABASE']
 $env:GATEWAY_SERVICE_KEY = $serviceKey
 $env:JWT_SECRET = $jwtSecret
 $env:CHANNEL_COMPANY_BASE_URL = 'http://172.18.200.114:3000/v1'
-$env:CHANNEL_COMPANY_API_KEY  = '***REMOVED***'
+$env:CHANNEL_COMPANY_API_KEY  = $gwEnv['CHANNEL_COMPANY_API_KEY']
 $env:CHANNEL_COMPANY_MODELS   = $modelName
 $env:CHANNEL_BAILIAN_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
-$env:CHANNEL_BAILIAN_API_KEY  = '***REMOVED***'
+$env:CHANNEL_BAILIAN_API_KEY  = $gwEnv['CHANNEL_BAILIAN_API_KEY']
 $env:CHANNEL_BAILIAN_MODELS   = 'qwen-plus,text-embedding-v3'
 
 # 7. model-gateway (26015) - mysql profile

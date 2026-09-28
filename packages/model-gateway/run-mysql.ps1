@@ -15,6 +15,9 @@ function Read-EnvFile($path) {
 }
 
 $vars = Read-EnvFile (Join-Path $PSScriptRoot '..\NestJS\.env')
+# 渠道真实密钥只存放在本目录 .env(被 .gitignore 忽略),
+# 历史上曾明文提交进 git 已泄露,严禁再写回任何被跟踪文件
+$gwKeys = Read-EnvFile (Join-Path $PSScriptRoot '.env')
 
 $env:DB_HOST = $vars['DB_HOST'];         if (-not $env:DB_HOST) { $env:DB_HOST = 'localhost' }
 $env:DB_PORT = $vars['DB_PORT'];         if (-not $env:DB_PORT) { $env:DB_PORT = '3306' }
@@ -32,10 +35,10 @@ $env:GATEWAY_SERVICE_KEY = $vars['NESTJS_SERVICE_KEY']
 # 注意: NestJS/ai-service 的 .env 已改为指向本网关,真实上游配置只在这里
 # 和 channels 表(管理端「仓库管理」可在线修改)持有。
 $env:CHANNEL_COMPANY_BASE_URL = 'http://172.18.200.114:3000/v1'
-$env:CHANNEL_COMPANY_API_KEY  = '***REMOVED***'
+$env:CHANNEL_COMPANY_API_KEY  = $gwKeys['CHANNEL_COMPANY_API_KEY']
 $env:CHANNEL_COMPANY_MODELS   = ($vars['MODEL_NAME'] | Where-Object { $_ }) -join ','
 $env:CHANNEL_BAILIAN_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
-$env:CHANNEL_BAILIAN_API_KEY  = '***REMOVED***'
+$env:CHANNEL_BAILIAN_API_KEY  = $gwKeys['CHANNEL_BAILIAN_API_KEY']
 $bailianModels = @($vars['BAILIAN_MODEL_NAME'], 'text-embedding-v3') | Where-Object { $_ }
 $env:CHANNEL_BAILIAN_MODELS   = ($bailianModels -join ',')
 
