@@ -704,18 +704,50 @@ async def rebuild_documents(
 # 单段音频上限(前端分段录音,每段 ~3s,10MB 绰绰有余)
 ASR_MAX_BYTES = 10 * 1024 * 1024
 
+# dashscope 密钥运行时解析缓存: {key, ts}。密钥统一存数据库 channels(来源)表,
+# 经网关内部接口获取,任何文件(.env/代码/文档)不再存放明文
+_dsc_key_cache: dict = {"key": "", "ts": 0.0}
+_DSC_KEY_TTL = 600  # 秒,10 分钟重取一次,管理端换 key 后最多 10 分钟生效
+
+
+def _resolve_dashscope_api_key() -> str:
+    """ASR 密钥解析: 旧环境变量兜底 → 网关内部接口(channels 表,内存缓存)。"""
+    import time
+
+    import httpx
+
+    key = os.getenv("DASHSCOPE_API_KEY", "")
+    if key:
+        return key  # 向后兼容:旧部署仍可用 env 注入
+    now = time.time()
+    if _dsc_key_cache["key"] and now - _dsc_key_cache["ts"] < _DSC_KEY_TTL:
+        return _dsc_key_cache["key"]
+    channel = os.getenv("DASHSCOPE_CHANNEL", "bailian")
+    base = os.getenv("MODEL_BASE_URL", "").rstrip("/")
+    svc = os.getenv("MODEL_API_KEY", "")
+    if not base or not svc:
+        raise RuntimeError("未配置 MODEL_BASE_URL/MODEL_API_KEY,无法获取 ASR 密钥")
+    url = f"{base}/channels/{channel}/api-key"
+    resp = httpx.get(url, headers={"X-Service-Key": svc}, timeout=5)
+    if resp.status_code != 200:
+        raise RuntimeError(f"获取 ASR 密钥失败({resp.status_code}):请确认渠道表已配置百炼密钥")
+    key = (resp.json() or {}).get("data", {}).get("apiKey", "")
+    if not key:
+        raise RuntimeError("渠道表中未配置百炼密钥,请在管理端仓库管理中设置")
+    _dsc_key_cache["key"] = key
+    _dsc_key_cache["ts"] = now
+    return key
+
 
 def _asr_recognize(wav_path: str) -> str:
     """同步调用 dashscope Recognition 做一次性文件识别(在线程池里跑)。"""
     import dashscope
     from dashscope.audio.asr import Recognition
 
-    # ASR 走 dashscope SDK 直连(不经 Java 网关),优先 DASHSCOPE_API_KEY
-    dashscope.api_key = os.getenv("DASHSCOPE_API_KEY") or os.getenv(
-        "BAILIAN_MODEL_API_KEY", ""
-    )
+    # ASR 走 dashscope SDK 直连(不经 Java 网关);密钥运行时从渠道表解析
+    dashscope.api_key = _resolve_dashscope_api_key()
     if not dashscope.api_key:
-        raise RuntimeError("未配置 DASHSCOPE_API_KEY,无法调用语音识别")
+        raise RuntimeError("未获取到 ASR 密钥,无法调用语音识别")
     recognition = Recognition(
         model=os.getenv("ASR_MODEL", "paraformer-realtime-v2"),
         format="wav",

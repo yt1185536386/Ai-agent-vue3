@@ -60,7 +60,8 @@ public class DataInitializer implements ApplicationRunner {
         seedChannelAndLogs();
     }
 
-    /** 渠道表为空且配置了环境变量时,写入真实 company/bailian 渠道 */
+    /** 渠道表为空且配置了环境变量时,写入真实 company/bailian 渠道;
+     *  密钥统一由管理端「仓库管理」维护,env 未配 key 时种占位渠道待配置 */
     private void seedRealChannels() {
         if (channelRepository.count() > 0) {
             return;
@@ -71,11 +72,13 @@ public class DataInitializer implements ApplicationRunner {
             c.setChannelKey("company");
             c.setProvider("openai");
             c.setBaseUrl(companyBaseUrl.replaceAll("/+$", ""));
-            c.setApiKey(companyApiKey);
+            c.setApiKey(companyApiKey.isBlank() ? "sk-please-config-me" : companyApiKey);
             c.setModels(toJsonArray(companyModels));
             c.setPriority(1);
             c.setEnableSearch(false);
-            c.setRemark("种子渠道(环境变量 CHANNEL_COMPANY_*)");
+            c.setRemark(companyApiKey.isBlank()
+                    ? "种子渠道:请在仓库管理中配置真实 apiKey 后启用"
+                    : "种子渠道(环境变量 CHANNEL_COMPANY_*)");
             channelRepository.save(c);
             log.info("已创建公司模型渠道: {}", c.getBaseUrl());
         }
@@ -85,11 +88,13 @@ public class DataInitializer implements ApplicationRunner {
             c.setChannelKey("bailian");
             c.setProvider("qwen");
             c.setBaseUrl(bailianBaseUrl.replaceAll("/+$", ""));
-            c.setApiKey(bailianApiKey);
+            c.setApiKey(bailianApiKey.isBlank() ? "sk-please-config-me" : bailianApiKey);
             c.setModels(toJsonArray(bailianModels));
             c.setPriority(2);
             c.setEnableSearch(true);
-            c.setRemark("种子渠道(环境变量 CHANNEL_BAILIAN_*)");
+            c.setRemark(bailianApiKey.isBlank()
+                    ? "种子渠道:请在仓库管理中配置真实 apiKey 后启用"
+                    : "种子渠道(环境变量 CHANNEL_BAILIAN_*)");
             channelRepository.save(c);
             log.info("已创建百炼模型渠道: {}", c.getBaseUrl());
         }

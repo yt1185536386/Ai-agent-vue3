@@ -8,10 +8,14 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * 内部渠道信息接口（/v1/**），供内部微服务查询渠道配置。
  * 鉴权走 ServiceKeyInterceptor，需要携带内部服务密钥。
+ * 渠道密钥唯一来源是 channels 表（管理端「仓库管理」维护）；
+ * 唯一的密钥下发口是 {@link #apiKey}，仅供无 OpenAI 兼容替代的原生 SDK
+ * 调用方（ASR/rerank）运行时获取，调用方须缓存且禁止落盘/写日志。
  */
 @RestController
 @RequestMapping("/v1/channels")
@@ -71,4 +75,19 @@ public class ChannelInfoController {
             List<String> models,
             boolean enableSearch
     ) {}
+
+    /**
+     * 渠道真实密钥下发（仅限内部服务,ASR/rerank 等百炼原生 SDK 调用方）。
+     * 密钥统一存 channels 表,不再出现在任何 .env/代码/文档;
+     * 调用方必须内存缓存(建议 ≥10 分钟)并周期性重取,禁止写入文件或日志。
+     */
+    @GetMapping("/{channelKey}/api-key")
+    public ApiResponse<Map<String, String>> apiKey(@PathVariable String channelKey) {
+        ChannelEntity entity = channelService.findEnabledByKey(channelKey);
+        String key = entity.getApiKey() == null ? "" : entity.getApiKey();
+        if (key.isBlank() || "sk-please-config-me".equals(key)) {
+            throw new IllegalStateException("渠道 " + channelKey + " 尚未配置真实密钥,请在管理端仓库管理中设置");
+        }
+        return ApiResponse.ok(Map.of("apiKey", key), "查询渠道密钥成功");
+    }
 }
