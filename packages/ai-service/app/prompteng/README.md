@@ -1,6 +1,7 @@
 # prompteng — Prompt 工程(内容生产者)
 
 > 系统提示词的版本管理、热更新与使用归因。约 900 行,管理台 /v1/pe/* 的后端。
+> 鉴权(方案A):Bearer JWT 验真身份 → NestJS 权限快照校验 `prompt:view`(查看)/ `prompt:manage`(变更),见 app/core/deps.py。
 
 ## 文件地图
 

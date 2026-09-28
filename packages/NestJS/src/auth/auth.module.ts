@@ -6,6 +6,7 @@ import { UsersModule } from '../users/users.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { JwtStrategy } from './jwt.strategy';
+import { BRUTE_FORCE_STORE, bruteForceStoreFactory } from './brute-force.store';
 
 @Module({
   imports: [
@@ -23,7 +24,16 @@ import { JwtStrategy } from './jwt.strategy';
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy],
+  providers: [
+    AuthService,
+    JwtStrategy,
+    {
+      // 登录防爆破存储:REDIS_ENABLED=true 走 Redis(多实例共享),缺省进程内存
+      provide: BRUTE_FORCE_STORE,
+      useFactory: bruteForceStoreFactory,
+      inject: [ConfigService],
+    },
+  ],
   exports: [AuthService],
 })
 export class AuthModule {}

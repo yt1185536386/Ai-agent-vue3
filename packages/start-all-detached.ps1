@@ -1,12 +1,46 @@
 ﻿# 启动 v3agent 全部常驻服务（分离进程，避免 Bash 后台任务被每 turn 杀掉）
+# ========== 0. 提权守卫（启停 redis / MySQL 服务需要管理员） ==========
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$isAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host '需要管理员权限，正在重新以管理员身份启动本脚本...'
+    Start-Process powershell -Verb RunAs -ArgumentList '-ExecutionPolicy','Bypass','-File',$PSCommandPath
+    exit
+}
+
 $root = 'D:\selfFile\python\vue3\v3agent\packages'
 
-# ========== 0. 清理残留进程（治本：防止 watch 僵尸进程抢端口） ==========
+# ========== 1. 启动基础设施服务（redis / MySQL，手动启动模式） ==========
+# 两个服务均已设为 Manual（个人笔记本不开机自启，省资源），由本脚本按需拉起。
+$infraServices = @('redis', 'MySQLEric')
+foreach ($svcName in $infraServices) {
+    $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+    if ($null -eq $svc) { Write-Warning "服务 $svcName 不存在，跳过"; continue }
+    if ($svc.Status -eq 'Running') {
+        Write-Host "服务 $svcName 已在运行"
+    } else {
+        Write-Host "启动服务 $svcName ..."
+        Start-Service -Name $svcName
+    }
+}
+# 等端口就绪：redis 6379 / MySQL 3306
+foreach ($port in @(6379, 3306)) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $ok = $false
+    while ($sw.Elapsed.TotalSeconds -lt 30) {
+        if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { $ok = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($ok) { Write-Host "基础设施端口 $port 已就绪" }
+    else { Write-Warning "端口 $port 未在 30 秒内就绪（对应服务可能启动失败，请检查 Windows 服务管理器）" }
+}
+
+# ========== 2. 清理残留进程（治本：防止 watch 僵尸进程抢端口） ==========
 # 历史教训：只杀监听端口的子进程会让 nest --watch / uvicorn --reload 的
 # 父进程存活并自动重拉实例，新旧互抢导致 EADDRINUSE 死循环。
 $ports = @(26010, 26011, 26012, 26013, 26015, 26016)
 
-# 0a. 杀掉当前占用这些端口的进程树
+# 2a. 杀掉当前占用这些端口的进程树
 foreach ($p in $ports) {
     $conns = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
     foreach ($c in $conns) {
@@ -15,7 +49,7 @@ foreach ($p in $ports) {
     }
 }
 
-# 0b. 杀掉本项目残留的 node(nest --watch / vite / npm 子进程)、
+# 2b. 杀掉本项目残留的 node(nest --watch / vite / npm 子进程)、
 #     python(uvicorn --reload 父进程)、java(spring-boot:run)
 $patterns = @(
     @{ Name = 'node';   Like = '*v3agent*packages*' },
@@ -73,18 +107,19 @@ $modelName = $nestEnv['MODEL_NAME']
 
 $mvn = 'D:\maven\apache-maven-3.9.16\bin\mvn.cmd'
 
-# 1. ai-service (26010)
+# 3. ai-service (26010)
 Start-ServiceProcess 'ai-service' (Join-Path $root 'ai-service') 'powershell' @(
     '-Command', '& .\.venv\Scripts\activate; python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 26010'
 )
 
-# 2. NestJS (26011)
+# 4. NestJS (26011) —— REDIS_ENABLED=true: 登录防爆破走 Redis(与 model-gateway 同一实例)
+$env:REDIS_ENABLED = 'true'
 Start-ServiceProcess 'NestJS' (Join-Path $root 'NestJS') 'cmd' @('/c', 'npm run start:dev')
 
-# 3. my-vue-app-ts (26012)
+# 5. my-vue-app-ts (26012)
 Start-ServiceProcess 'my-vue-app-ts' (Join-Path $root 'my-vue-app-ts') 'cmd' @('/c', 'npm run dev')
 
-# 4. ServerManegeUI (26013)
+# 6. ServerManegeUI (26013)
 Start-ServiceProcess 'ServerManegeUI' (Join-Path $root 'ServerManegeUI') 'cmd' @('/c', 'npm run dev')
 
 $mg = Join-Path $root 'model-gateway'
@@ -102,14 +137,15 @@ $env:CHANNEL_BAILIAN_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/
 $env:CHANNEL_BAILIAN_API_KEY  = '***REMOVED***'
 $env:CHANNEL_BAILIAN_MODELS   = 'qwen-plus,text-embedding-v3'
 
+# 7. model-gateway (26015) - mysql profile
 Start-ServiceProcess 'model-gateway' $mg $mvn @(
     '-Dmaven.repo.local=D:\maven\repository',
     'spring-boot:run',
     '-Dspring-boot.run.profiles=mysql',
-    "-Dspring-boot.run.jvmArguments=-Dgateway.jwt.secret=$jwtSecret -Dgateway.service-key=$serviceKey"
+    "-Dspring-boot.run.jvmArguments=-Dgateway.jwt.secret=$jwtSecret -Dgateway.service-key=$serviceKey -Dgateway.redis.enabled=true"
 )
 
-# 6. rag-service (26016)
+# 8. rag-service (26016)
 $rag = Join-Path $root 'rag-service'
 Start-ServiceProcess 'rag-service' $rag $mvn @(
     '-Dmaven.repo.local=D:\maven\repository',
@@ -133,6 +169,7 @@ if (-not (Wait-Port -Port 26016 -TimeoutSeconds 240)) {
 
 Write-Host ''
 Write-Host '全部服务已分离启动，请等待 10-20 秒后访问:'
+Write-Host '  基础设施: redis(6379) + MySQL(3306) 已随本脚本启动'
 Write-Host '  业务端 http://localhost:26012'
 Write-Host '  管理端 http://localhost:26013'
 Write-Host '  NestJS  http://localhost:26011'

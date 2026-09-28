@@ -1,8 +1,9 @@
 """/v1/cx/* 路由:检索事件 / context 快照查询、context 维度指标、
 评测用例管理、离线评测触发与结果上报、检索策略管理。
 
-鉴权:require_admin_user(管理台经 vite 代理直连;细粒度权限码 ctx:view
-在 NestJS 侧校验)。
+鉴权(方案A):管理台经 vite 代理直连,Bearer JWT 验真身份后由 NestJS
+权限快照校验 ctx:view 权限码;metrics/report 为 eval 机器上报,
+走服务密钥鉴权(require_service_key)。
 """
 import json
 import os
@@ -17,11 +18,17 @@ from app.contexteng import evaluator, metrics
 from app.contexteng import strategy as cx_strategy
 from app.contexteng.models import CxContextSnapshot, CxEvalCase, CxRetrievalEvent
 from app.core.db import get_session
-from app.core.deps import require_admin_user
+from app.core.deps import require_perm, require_service_key
 
 router = APIRouter(
     prefix="/v1/cx", tags=["contexteng"],
-    dependencies=[Depends(require_admin_user)],
+    dependencies=[Depends(require_perm("ctx:view"))],
+)
+
+# 机器间上报专用(离线评测结果上板):服务密钥鉴权,与浏览器 JWT 鉴权分离
+report_router = APIRouter(
+    prefix="/v1/cx", tags=["contexteng"],
+    dependencies=[Depends(require_service_key)],
 )
 
 
@@ -148,7 +155,7 @@ async def metrics_trends(
     return await metrics.trends(session, days)
 
 
-@router.post("/metrics/report")
+@report_router.post("/metrics/report")
 async def report_metrics(body: dict, session: AsyncSession = Depends(get_session)):
     """离线评测结果上报(「离线指标上板」):
     kind=retrieval → 写 cx_metrics_daily 的 recall_at_k / precision_at_k;
@@ -248,12 +255,13 @@ async def recycle_eval_case(body: dict, session: AsyncSession = Depends(get_sess
 
 @router.post("/eval/run")
 async def run_eval(body: dict | None = None,
-                   user_id: str = Depends(require_admin_user),
+                   ctx: dict = Depends(require_perm("ctx:view")),
                    session: AsyncSession = Depends(get_session)):
     """触发离线 retrieval 评测(in-process 调 search_chunks),
     结果写 cx_metrics_daily 的 recall_at_k / precision_at_k"""
     from app.main import PROVIDERS  # 延迟 import 避免循环
     body = body or {}
+    user_id = ctx["userId"]
     provider = PROVIDERS.get(os.getenv("EMBED_PROVIDER", "bailian"))
     if not provider:
         raise HTTPException(500, "未配置嵌入模型来源")

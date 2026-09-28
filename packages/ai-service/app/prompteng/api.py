@@ -1,18 +1,18 @@
 """/v1/pe/* 路由:Prompt 模板管理 + prompt 维度指标。
 
-鉴权:require_admin_user(管理台经 vite 代理直连;细粒度权限码在
-NestJS 侧校验,prompt:manage / prompt:view)。
+鉴权(方案A):管理台经 vite 代理直连,Bearer JWT 验真身份后由 NestJS
+权限快照校验权限码 —— 查看类 prompt:view,变更类 prompt:manage。
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
-from app.core.deps import require_admin_user
+from app.core.deps import require_perm
 from app.prompteng import metrics, service
 
 router = APIRouter(
     prefix="/v1/pe", tags=["prompteng"],
-    dependencies=[Depends(require_admin_user)],
+    dependencies=[Depends(require_perm("prompt:view"))],
 )
 
 
@@ -25,7 +25,7 @@ async def list_templates(
     return {"templates": await service.list_templates(session, group)}
 
 
-@router.post("/templates", status_code=201)
+@router.post("/templates", status_code=201, dependencies=[Depends(require_perm("prompt:manage"))])
 async def create_template(body: dict, session: AsyncSession = Depends(get_session)):
     """新建模板(自动建 v1 draft)"""
     try:
@@ -52,7 +52,7 @@ async def list_versions(key: str, session: AsyncSession = Depends(get_session)):
         raise HTTPException(404, str(e))
 
 
-@router.post("/templates/{key}/versions", status_code=201)
+@router.post("/templates/{key}/versions", status_code=201, dependencies=[Depends(require_perm("prompt:manage"))])
 async def add_version(key: str, body: dict, session: AsyncSession = Depends(get_session)):
     """提交新版本(draft)"""
     try:
@@ -66,7 +66,7 @@ async def add_version(key: str, body: dict, session: AsyncSession = Depends(get_
         raise HTTPException(404, str(e))
 
 
-@router.post("/templates/{key}/activate")
+@router.post("/templates/{key}/activate", dependencies=[Depends(require_perm("prompt:manage"))])
 async def activate(key: str, body: dict, session: AsyncSession = Depends(get_session)):
     """激活指定版本(热更新 register_rules / 模板缓存,记录 note)"""
     try:
@@ -78,7 +78,7 @@ async def activate(key: str, body: dict, session: AsyncSession = Depends(get_ses
         raise HTTPException(400, str(e))
 
 
-@router.post("/templates/{key}/disable")
+@router.post("/templates/{key}/disable", dependencies=[Depends(require_perm("prompt:manage"))])
 async def disable(key: str, session: AsyncSession = Depends(get_session)):
     """停用,回退代码默认"""
     try:
@@ -87,7 +87,7 @@ async def disable(key: str, session: AsyncSession = Depends(get_session)):
         raise HTTPException(404, str(e))
 
 
-@router.delete("/templates/{key}")
+@router.delete("/templates/{key}", dependencies=[Depends(require_perm("prompt:manage"))])
 async def delete_template(key: str, session: AsyncSession = Depends(get_session)):
     """删除模板整体(含所有版本)"""
     try:
@@ -97,7 +97,7 @@ async def delete_template(key: str, session: AsyncSession = Depends(get_session)
         raise HTTPException(404, str(e))
 
 
-@router.put("/templates/{key}/versions/{version}")
+@router.put("/templates/{key}/versions/{version}", dependencies=[Depends(require_perm("prompt:manage"))])
 async def update_version(
     key: str,
     version: int,
@@ -118,7 +118,7 @@ async def update_version(
         raise HTTPException(400, str(e))
 
 
-@router.delete("/templates/{key}/versions/{version}")
+@router.delete("/templates/{key}/versions/{version}", dependencies=[Depends(require_perm("prompt:manage"))])
 async def delete_version(
     key: str,
     version: int,

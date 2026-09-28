@@ -20,6 +20,33 @@ public class ChannelInfoController {
 
     private final ChannelService channelService;
 
+    /**
+     * 启用渠道列表(ai-service 注册表与 NestJS ModelsService 用):
+     * 只暴露 channelKey/name/开关位/模型列表,baseUrl/apiKey 等真实密钥永不下发。
+     * 语义与原消费方 SQL 对齐:status=1 且 channelKey 非空,按 priority 排序。
+     */
+    @GetMapping
+    public ApiResponse<List<ChannelSummary>> listEnabled() {
+        List<ChannelSummary> list = channelService.listEnabled().stream()
+                .filter(c -> c.getChannelKey() != null && !c.getChannelKey().isBlank())
+                .map(c -> new ChannelSummary(
+                        c.getChannelKey(),
+                        c.getName(),
+                        Boolean.TRUE.equals(c.getEnableSearch()),
+                        Boolean.TRUE.equals(c.getSupportsTools()),
+                        ChannelService.parseModels(c.getModels())))
+                .toList();
+        return ApiResponse.ok(list, "查询启用渠道成功");
+    }
+
+    public record ChannelSummary(
+            String channelKey,
+            String name,
+            boolean enableSearch,
+            boolean supportsTools,
+            List<String> models
+    ) {}
+
     @GetMapping("/{channelKey}")
     public ApiResponse<ChannelInfo> getByKey(@PathVariable String channelKey) {
         ChannelEntity entity = channelService.findEnabledByKey(channelKey);

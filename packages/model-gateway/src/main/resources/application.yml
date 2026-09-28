@@ -25,12 +25,21 @@ spring:
     console:
       enabled: true
       path: /h2-console
+  # Redis 连接(仅 gateway.redis.enabled=true 时实际使用)
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
   jackson:
     default-property-inclusion: non_null
 
 gateway:
   # /v1/** 内部服务密钥(ai-service 等内部调用方持有,与 NESTJS_SERVICE_KEY 同值)
   service-key: ${GATEWAY_SERVICE_KEY:}
+  # H1 Redis 化开关: 单实例保持 false(进程内存,零依赖);
+  # 多实例水平扩容时置 true(限流/熔断/配额共享),需提供 spring.data.redis 连接
+  redis:
+    enabled: ${REDIS_ENABLED:false}
   # 跨域白名单(逗号分隔,支持 origin pattern);生产环境必须显式配置
   cors:
     allowed-origins: ${CORS_ORIGINS:http://localhost:26012,http://localhost:26013}

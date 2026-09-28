@@ -8,14 +8,11 @@ import com.v3agent.gateway.ratelimit.PolicyEntity;
 import com.v3agent.gateway.ratelimit.PolicyRepository;
 import com.v3agent.gateway.repo.ChannelEntity;
 import com.v3agent.gateway.repo.ChannelRepository;
-import com.v3agent.gateway.user.UserEntity;
-import com.v3agent.gateway.user.UserRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
@@ -23,18 +20,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
-/** 首次启动种子数据: 管理员账号 / 默认策略 / 示例渠道 / 演示调用日志 */
+/** 首次启动种子数据: 默认策略 / 示例渠道 / 演示调用日志(用户种子在 NestJS 侧) */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class DataInitializer implements ApplicationRunner {
 
-    private final UserRepository userRepository;
     private final ChannelRepository channelRepository;
     private final PolicyRepository policyRepository;
     private final AlertRuleRepository alertRuleRepository;
     private final InvokeLogRepository invokeLogRepository;
-    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
 
     @Value("${gateway.seed.enabled:true}")
     private boolean seedEnabled;
@@ -62,7 +57,6 @@ public class DataInitializer implements ApplicationRunner {
         if (!seedEnabled) {
             return;
         }
-        seedUsers();
         seedChannelAndLogs();
     }
 
@@ -115,26 +109,6 @@ public class DataInitializer implements ApplicationRunner {
             return new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(models);
         } catch (Exception e) {
             return "[]";
-        }
-    }
-
-    private void seedUsers() {
-        if (!userRepository.existsByUsername("admin")) {
-            UserEntity admin = new UserEntity();
-            admin.setUsername("admin");
-            admin.setPasswordHash(passwordEncoder.encode("admin123"));
-            admin.setDisplayName("超级管理员");
-            admin.setIsSuperAdmin(true);
-            userRepository.save(admin);
-            log.info("已创建初始管理员: admin / admin123 / id={}", admin.getId());
-        }
-        if (!userRepository.existsByUsername("ysf")) {
-            UserEntity demo = new UserEntity();
-            demo.setUsername("ysf");
-            demo.setPasswordHash(passwordEncoder.encode("123456"));
-            demo.setDisplayName("演示用户");
-            demo.setIsSuperAdmin(false);
-            userRepository.save(demo);
         }
     }
 

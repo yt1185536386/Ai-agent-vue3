@@ -1,6 +1,7 @@
 # contexteng — Context 工程(现场记录者)
 
 > Context 的观测/评测/调参闭环:只记录不干预(第一阶段定位)。约 1000 行,管理台 /v1/cx/* 的后端。
+> 鉴权(方案A):Bearer JWT 验真身份 → NestJS 权限快照校验 `ctx:view`;metrics/report 为 eval 机器上报,走服务密钥。
 
 ## 文件地图
 

@@ -1,15 +1,11 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { Inject, Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { randomUUID } from 'crypto';
 import { SafeUser, UsersService } from '../users/users.service';
 import { LoginDto, RegisterDto } from './auth.controller';
-
-/** 登录失败锁定记录:key = username|ip */
-interface LoginFailRecord {
-  count: number;
-  lockedUntil: number;
-}
+import { BRUTE_FORCE_STORE, bruteForceStoreFactory } from './brute-force.store';
+import type { BruteForceStore } from './brute-force.store';
 
 @Injectable()
 export class AuthService {
@@ -17,11 +13,12 @@ export class AuthService {
     private readonly usersService: UsersService,
     private readonly jwtService: JwtService,
     private readonly config: ConfigService,
+    @Inject(BRUTE_FORCE_STORE)
+    private readonly bruteForce: BruteForceStore,
   ) {}
 
-  // ---------- 登录防爆破(单实例内存版;多实例部署时换 Redis) ----------
+  // ---------- 登录防爆破(存储可插拔:内存/Redis,见 brute-force.store.ts) ----------
   /** 同一 username|ip 连续失败达上限后锁定一段时间 */
-  private readonly loginFails = new Map<string, LoginFailRecord>();
   private readonly LOGIN_MAX_FAILS = 5;
   private readonly LOGIN_LOCK_MS = 15 * 60_000;
 
@@ -29,8 +26,8 @@ export class AuthService {
     return `${username}|${clientIp || 'unknown'}`;
   }
 
-  private assertNotLocked(key: string): void {
-    const rec = this.loginFails.get(key);
+  private async assertNotLocked(key: string): Promise<void> {
+    const rec = await this.bruteForce.getRecord(key);
     if (rec && rec.lockedUntil > Date.now()) {
       const minutes = Math.ceil((rec.lockedUntil - Date.now()) / 60_000);
       throw new UnauthorizedException(
@@ -39,21 +36,8 @@ export class AuthService {
     }
   }
 
-  private recordLoginFail(key: string): void {
-    const rec = this.loginFails.get(key);
-    const count = (rec?.count ?? 0) + 1;
-    const lockedUntil =
-      count >= this.LOGIN_MAX_FAILS ? Date.now() + this.LOGIN_LOCK_MS : 0;
-    this.loginFails.set(key, { count, lockedUntil });
-    // 顺带清理已过锁定期的记录,防止 Map 无限增长
-    if (this.loginFails.size > 10_000) {
-      const now = Date.now();
-      for (const [k, v] of this.loginFails) {
-        if (v.lockedUntil !== 0 && v.lockedUntil < now) {
-          this.loginFails.delete(k);
-        }
-      }
-    }
+  private async recordLoginFail(key: string): Promise<void> {
+    await this.bruteForce.recordFail(key, this.LOGIN_MAX_FAILS, this.LOGIN_LOCK_MS);
   }
 
   async register(dto: RegisterDto) {
@@ -67,10 +51,10 @@ export class AuthService {
 
   async login(dto: LoginDto, clientIp = '') {
     const key = this.loginKey(dto.username, clientIp);
-    this.assertNotLocked(key);
+    await this.assertNotLocked(key);
     const user = await this.usersService.findByUsername(dto.username);
     if (!user) {
-      this.recordLoginFail(key);
+      await this.recordLoginFail(key);
       throw new UnauthorizedException('用户名或密码错误');
     }
     if (user.status === 0) {
@@ -78,10 +62,10 @@ export class AuthService {
     }
     const valid = await this.usersService.validatePassword(user, dto.password);
     if (!valid) {
-      this.recordLoginFail(key);
+      await this.recordLoginFail(key);
       throw new UnauthorizedException('用户名或密码错误');
     }
-    this.loginFails.delete(key);
+    await this.bruteForce.clear(key);
     await this.usersService.updateLastLogin(user.id);
     const safe = this.usersService.toSafe(user);
     const access_token = this.signToken(safe);

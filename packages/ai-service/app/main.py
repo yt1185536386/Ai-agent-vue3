@@ -70,6 +70,7 @@ import app.prompteng.models  # noqa: F401
 import app.contexteng.models  # noqa: F401
 from app.prompteng.api import router as pe_router
 from app.contexteng.api import router as cx_router
+from app.contexteng.api import report_router as cx_report_router
 from app.contexteng import collector as cx_collector
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -85,8 +86,9 @@ from app.dblog import attach_mysql_logging  # noqa: E402
 
 attach_mysql_logging()
 
-# 模型来源统一以 model-gateway channels 表为准(见 app/providers/registry.py),
-# PROVIDERS 为进程内缓存(15s TTL,原地刷新),环境变量仅作查库失败时的兜底
+# 模型来源统一以 model-gateway internal 渠道接口为准(GET /v1/channels,
+# 读收口后不再直读网关库,见 app/providers/registry.py),
+# PROVIDERS 为进程内缓存(15s TTL,原地刷新),环境变量仅作接口失败时的兜底
 
 # NestJS 网关调用 AI 服务时的内部鉴权密钥
 NESTJS_SERVICE_KEY = os.getenv("NESTJS_SERVICE_KEY")
@@ -115,6 +117,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AI Service", lifespan=lifespan)
 app.include_router(pe_router)   # /v1/pe/*  Prompt 工程
 app.include_router(cx_router)   # /v1/cx/*  Context 工程
+app.include_router(cx_report_router)  # /v1/cx/metrics/report(服务密钥鉴权,eval 上报)
 
 
 # ============================================================

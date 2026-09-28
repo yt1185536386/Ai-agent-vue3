@@ -1,14 +1,27 @@
-"""共享 FastAPI 依赖:内部鉴权。
+"""共享 FastAPI 依赖:内部鉴权与管理台鉴权。
 
-require_service_key: NestJS 网关 → ai-service 的服务间鉴权(原有约定)。
-require_admin_user:   管理台(ServerManegeUI)→ /v1/pe /v1/cx 的鉴权。
-  管理台经 vite 代理直连 ai-service,不持有服务密钥;此处要求 X-User-Id 非空,
-  若携带 X-Service-Key 则必须匹配。细粒度权限码(prompt:manage 等)在
-  NestJS 侧与前端菜单层校验(见改造计划 §7.3)。
+require_service_key: NestJS 网关 → ai-service 的服务间鉴权(原有约定):
+  X-Service-Key 必须匹配 + X-User-Id 非空,调用方为受信内部服务。
+
+require_perm(code):   管理台(ServerManegeUI)→ /v1/pe /v1/cx 的鉴权(方案A,替代
+  弱鉴权版 require_admin_user 的"X-User-Id 自报身份"):
+  1. Authorization: Bearer <JWT> —— 用与 NestJS 共享的 JWT_SECRET 本地验签
+     (HS256 + exp),身份由凭证密码学保证,不再信任自报头;
+  2. sub(userId) → 调 NestJS GET /internal/auth/context 换取权限快照
+     (X-Service-Key 服务间调用,30s TTL 缓存,权限解析权威仍是 NestJS 单份实现);
+  3. isSuperAdmin 直通,否则要求快照 permissionCodes 包含指定权限码。
+  任何一环失败即 401/403;NestJS 不可达时 fail-close(503,管理台低频操作可接受)。
 """
 import os
+import time
 
+import httpx
+import jwt
 from fastapi import Header, HTTPException
+
+# 权限快照缓存 TTL(秒),与 NestJS loadAuthContext 30s 语义对齐
+_CTX_TTL_SECONDS = 30.0
+_ctx_cache: dict[str, tuple[float, dict]] = {}
 
 
 def _service_key() -> str | None:
@@ -31,14 +44,69 @@ async def require_service_key(
     return x_user_id
 
 
-async def require_admin_user(
-    x_service_key: str = Header(default=""),
-    x_user_id: str | None = Header(default=None),
-) -> str:
-    """管理台端点鉴权:X-User-Id 必填;携带服务密钥时必须匹配"""
-    if not x_user_id:
-        raise HTTPException(400, "Missing X-User-Id")
+async def _auth_context(user_id: str) -> dict | None:
+    """从 NestJS 换取用户鉴权快照(30s TTL 缓存)。
+
+    返回 None 表示用户不存在;NestJS 不可达时抛 503(fail-close)。
+    """
+    now = time.monotonic()
+    hit = _ctx_cache.get(user_id)
+    if hit and hit[0] > now:
+        return hit[1]
+
+    base = (os.getenv("NESTJS_SERVICE_BASE_URL") or "http://localhost:26011").rstrip("/")
     key = _service_key()
-    if x_service_key and key and x_service_key != key:
-        raise HTTPException(401, "Invalid service key")
-    return x_user_id
+    if not key:
+        raise HTTPException(500, "AI 服务未配置 NESTJS_SERVICE_KEY")
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(
+                f"{base}/internal/auth/context",
+                params={"userId": user_id},
+                headers={"X-Service-Key": key},
+            )
+    except Exception:
+        raise HTTPException(503, "鉴权服务(NestJS)不可达,请稍后重试")
+    if resp.status_code == 401:
+        return None  # 用户不存在(internal API 401 语义)
+    if resp.status_code != 200:
+        raise HTTPException(503, "鉴权服务返回异常")
+    ctx = resp.json()
+    _ctx_cache[user_id] = (now + _CTX_TTL_SECONDS, ctx)
+    return ctx
+
+
+def require_perm(code: str):
+    """管理台端点鉴权工厂:验真 JWT 身份 + 校验指定权限码。
+
+    用法: Depends(require_perm("prompt:manage")) 或路由 dependencies=[...]。
+    超管直通;返回鉴权上下文 dict(含 userId/username/permissionCodes)。
+    """
+    async def _dependency(authorization: str = Header(default="")) -> dict:
+        secret = os.getenv("JWT_SECRET")
+        if not secret:
+            raise HTTPException(500, "AI 服务未配置 JWT_SECRET")
+        token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        if not token:
+            raise HTTPException(401, "缺少访问凭证")
+        try:
+            payload = jwt.decode(token, secret, algorithms=["HS256"])
+        except jwt.ExpiredSignatureError:
+            raise HTTPException(401, "登录已过期,请重新登录")
+        except jwt.InvalidTokenError:
+            raise HTTPException(401, "无效访问凭证")
+        user_id = payload.get("sub")
+        if not user_id:
+            raise HTTPException(401, "无效访问凭证")
+
+        ctx = await _auth_context(user_id)
+        if ctx is None:
+            raise HTTPException(401, "用户不存在或已被禁用")
+        if ctx.get("status") != 1:  # 1=ACTIVE(与 NestJS PermissionGuard 同语义)
+            raise HTTPException(403, "账号已被禁用")
+        if not ctx.get("isSuperAdmin") and code not in (ctx.get("permissionCodes") or []):
+            raise HTTPException(403, f"缺少权限:{code}")
+        return ctx
+
+    _dependency.__name__ = f"require_perm_{code.replace(':', '_')}"
+    return _dependency

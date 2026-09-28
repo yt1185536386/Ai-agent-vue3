@@ -1,21 +1,23 @@
 """
-模型来源注册表:以 model-gateway 的 channels 表为唯一数据源(与 NestJS
-ModelsService 语义对齐:status=1 且 channelKey 非空,按 priority 排序)。
+模型来源注册表:以 model-gateway internal 渠道接口为唯一数据源
+(GET /v1/channels,X-Service-Key 鉴权,语义与原 channels 表 SQL 对齐:
+status=1 且 channelKey 非空,按 priority 排序)。
 
-安全约定与 NestJS 一致:base_url/api_key 不下发渠道里的上游真实地址与密钥,
-调用统一经 Java model-gateway(MODEL_BASE_URL + 内部服务密钥),key 经
-X-Channel-Key 头传给网关做渠道路由,限流/熔断/计量都在网关侧完成。
+读收口(消除分布式单体):ai-service 不再直读网关侧 channels 表,
+渠道真实地址/密钥只在网关侧,本服务调用统一经网关(MODEL_BASE_URL +
+内部服务密钥),key 经 X-Channel-Key 头传给网关做渠道路由,
+限流/熔断/计量都在网关侧完成。
 
 缓存策略:15s TTL + 未命中强制刷新(管理端新增渠道后首次调用即可见)。
-查库失败时保留旧缓存;进程内还没有任何缓存时回落到环境变量构造的静态来源,
-保证首次部署/网关未建表时可用。channels 表查询成功但为空时原样返回空
-(管理端全部停用时客户端不应看到任何来源,不能用环境变量绕过禁用)。
+接口失败时保留旧缓存;进程内还没有任何缓存时回落到环境变量构造的
+静态来源,保证首次部署/网关不可用时可用。接口成功但返回空列表时
+原样返回空(管理端全部停用时客户端不应看到任何来源,不能用环境变量绕过禁用)。
 """
 import logging
 import os
 import time
 
-from sqlalchemy import text
+import httpx
 
 log = logging.getLogger(__name__)
 
@@ -27,13 +29,14 @@ def _strip(url: str | None) -> str:
     return (url or "").rstrip("/")
 
 
-def _bit(v) -> bool:
-    """MySQL BIT(1) 经 aiomysql 读出为 bytes(b'\\x00'/b'\\x01'),统一转 bool"""
-    return v is True or v == 1 or v == b"\x01"
+def _gateway_origin(url: str) -> str:
+    """MODEL_BASE_URL 形如 http://host:26015/v1(OpenAI 兼容 base),
+    internal 接口挂在该 origin 的 /v1/channels,需剥掉 /v1 后缀防 /v1/v1"""
+    return url[:-3] if url.endswith("/v1") else url
 
 
 def _env_providers() -> dict[str, dict]:
-    """环境变量构造的兜底来源(仅在查库失败且无任何缓存时使用)"""
+    """环境变量构造的兜底来源(仅在接口失败且无任何缓存时使用)"""
     providers = {
         "company": {
             "key": "company",
@@ -61,26 +64,35 @@ def _env_providers() -> dict[str, dict]:
 PROVIDERS: dict[str, dict] = _env_providers()
 
 
+async def _fetch_enabled_channels() -> list[dict]:
+    """从 model-gateway internal 接口拉取启用渠道列表"""
+    gateway_base = _strip(os.getenv("MODEL_BASE_URL"))
+    service_key = os.getenv("MODEL_API_KEY", "")
+    if not gateway_base or not service_key:
+        raise RuntimeError("MODEL_BASE_URL / MODEL_API_KEY 未配置,无法查询渠道")
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.get(
+            f"{_gateway_origin(gateway_base)}/v1/channels",
+            headers={"X-Service-Key": service_key},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    if payload.get("errCode") != "0":
+        raise RuntimeError(f"渠道查询失败: {payload.get('errMsg')}")
+    return payload.get("data") or []
+
+
 async def refresh_providers(force: bool = False) -> None:
-    """从 channels 表刷新来源缓存;失败时保留旧缓存"""
+    """从 model-gateway internal 接口刷新来源缓存;失败时保留旧缓存"""
     global _cache_at
     if not force and time.monotonic() - _cache_at < CACHE_TTL:
         return
     _cache_at = time.monotonic()
 
-    # 延迟 import:db 引擎在 lifespan 里 init_db 之后才可用
-    from app.core.db import sessionmaker
-
     try:
-        async with sessionmaker()() as session:
-            rows = (await session.execute(text(
-                "SELECT channelKey, name, enableSearch, supportsTools "
-                "FROM channels WHERE status = 1 "
-                "AND channelKey IS NOT NULL AND channelKey != '' "
-                "ORDER BY priority ASC, name ASC"
-            ))).all()
+        rows = await _fetch_enabled_channels()
     except Exception as e:
-        log.warning("读取 channels 表失败,保留现有来源缓存: %s", e)
+        log.warning("查询启用渠道失败,保留现有来源缓存: %s", e)
         if not PROVIDERS:
             PROVIDERS.update(_env_providers())
         return
@@ -89,17 +101,20 @@ async def refresh_providers(force: bool = False) -> None:
     gateway_base = _strip(os.getenv("MODEL_BASE_URL"))
     service_key = os.getenv("MODEL_API_KEY", "")
     new: dict[str, dict] = {}
-    for key, name, enable_search, supports_tools in rows:
+    for row in rows:
+        key = row.get("channelKey")
+        if not key:
+            continue
         new[key] = {
             "key": key,
-            "name": name,
+            "name": row.get("name") or key,
             "base_url": gateway_base,
             "api_key": service_key,
-            "enable_search": _bit(enable_search),
-            "supports_tools": _bit(supports_tools),
+            "enable_search": bool(row.get("enableSearch")),
+            "supports_tools": bool(row.get("supportsTools")),
         }
     if not new and not PROVIDERS:
-        # 首次启动表为空:回落环境变量,保证首次部署可用
+        # 首次启动渠道列表为空:回落环境变量,保证首次部署可用
         new = _env_providers()
     PROVIDERS.clear()
     PROVIDERS.update(new)

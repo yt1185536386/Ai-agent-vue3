@@ -9,6 +9,7 @@ import { UserPermissionGrant } from './user-permission.entity';
 import { AuditLog } from '../audit/audit-log.entity';
 import { UsersService } from './users.service';
 import { UsersController } from './users.controller';
+import { InternalAuthController } from './internal-auth.controller';
 import { JobLevelsController } from './job-levels.controller';
 import { DepartmentsController } from './departments.controller';
 import { AuditLogsController } from './audit-logs.controller';
@@ -29,6 +30,7 @@ import { PermConfigController } from './perm-config.controller';
   providers: [UsersService],
   controllers: [
     UsersController,
+    InternalAuthController,
     JobLevelsController,
     DepartmentsController,
     AuditLogsController,
