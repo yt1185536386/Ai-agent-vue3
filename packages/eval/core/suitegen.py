@@ -14,7 +14,7 @@ async def export_retrieval_suite(filename: str = "retrieval.json") -> tuple[str,
     """导出 enabled 用例到 suites/<filename>,返回 (路径, 用例数)"""
     from sqlalchemy import select
     from app.contexteng.models import CxEvalCase
-    from app.db import sessionmaker
+    from app.core.db import sessionmaker
 
     async with sessionmaker()() as s:
         rows = (await s.execute(

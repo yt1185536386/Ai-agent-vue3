@@ -1,0 +1,24 @@
+[
+  {
+    "id": "evalcase-杭州机房B",
+    "query": "公司的部署服务器在哪个机房？",
+    "expect_doc_ids": [
+      "fffd722b9bd540fcac4df519bb84019d"
+    ],
+    "expect_contains": [
+      "杭州机房B"
+    ],
+    "source": "manual"
+  },
+  {
+    "id": "evalcase-自研AI助手",
+    "query": "v3agent 是什么？",
+    "expect_doc_ids": [
+      "13e4b0137b81405d97bea38668b9bfb8"
+    ],
+    "expect_contains": [
+      "AI"
+    ],
+    "source": "manual"
+  }
+]

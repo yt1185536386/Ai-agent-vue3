@@ -25,8 +25,14 @@ def setup() -> dict:
         sys.path.insert(0, AI_SERVICE_DIR)
     from dotenv import load_dotenv
     load_dotenv(os.path.join(AI_SERVICE_DIR, ".env"))
-    from app.db import init_db
+    from app.core.db import init_db, init_rag_db, set_storage
     init_db(os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./ai_service.db"))
+    # RAG 向量存储与 app/main.py lifespan 同构(postgres→PG ai_rag,mysql 为回滚旧路径)
+    _rag_storage = os.getenv("RAG_STORAGE", "postgres").strip().lower()
+    set_storage(_rag_storage)
+    if _rag_storage == "postgres":
+        init_rag_db(os.getenv("RAG_DATABASE_URL",
+                              "postgresql+asyncpg://rag:rag@localhost:5433/ai_rag"))
     # 业务装配(规则/卡片钩子注册)在 import app.agent 时完成
     import app.agent  # noqa: F401
     _initialized = True
@@ -55,16 +61,16 @@ def providers() -> dict:
     return {k: v for k, v in all_providers.items() if v["base_url"]}
 
 
-def build_eval_agent(provider_key: str, model: str, user_id: str = "eval",
-                     with_rag: bool = False, checkpointer=None,
-                     body: dict | None = None):
+async def build_eval_agent(provider_key: str, model: str, user_id: str = "eval",
+                           with_rag: bool = False, checkpointer=None,
+                           body: dict | None = None):
     """构造评测用 Agent(复用业务装配,保证测的就是线上跑的东西)。"""
     from app.agent import build_agent
     provider = providers()[provider_key]
     embed_provider = None
     if with_rag:
         embed_provider = providers().get(os.getenv("EMBED_PROVIDER", "bailian"))
-    return build_agent(
+    return await build_agent(
         provider, model, body or {},
         user_id=user_id,
         embed_provider=embed_provider,

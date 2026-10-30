@@ -16,18 +16,22 @@ import logging
 import uuid
 
 from app.contexteng.events import ContextSnapshot, PromptUsageEvent, RetrievalEvent
-from app.contexteng.models import CxContextSnapshot, CxRetrievalEvent
+from app.contexteng.models import CxContextSnapshot, CxRetrievalEvent, CxToolCall
 
 log = logging.getLogger(__name__)
 
-# 请求级上下文:{"user_id": ..., "conversation_id": ...(adhoc 为 "")}
+# 请求级上下文:{"user_id": ..., "conversation_id": ...(adhoc 为 ""), "request_id": ...}
 _request_ctx: contextvars.ContextVar[dict] = contextvars.ContextVar(
-    "cx_request_ctx", default={"user_id": "", "conversation_id": ""})
+    "cx_request_ctx", default={"user_id": "", "conversation_id": "", "request_id": ""})
 
 
-def bind_request_context(user_id: str, conversation_id: str) -> None:
-    """请求入口调用:绑定当前请求的用户与会话(供工具/钩子读取)"""
-    _request_ctx.set({"user_id": user_id or "", "conversation_id": conversation_id or ""})
+def bind_request_context(user_id: str, conversation_id: str, request_id: str = "") -> None:
+    """请求入口调用:绑定用户、会话与全链路 Request ID(供工具/钩子读取)"""
+    _request_ctx.set({
+        "user_id": user_id or "",
+        "conversation_id": conversation_id or "",
+        "request_id": request_id or "",
+    })
 
 
 def current_context() -> dict:
@@ -81,6 +85,39 @@ async def _insert_retrieval(event: dict) -> None:
             hits=json.dumps(event.get("hits", []), ensure_ascii=False),
             hit_count=event.get("hit_count", 0),
             max_score=event.get("max_score", 0.0),
+            latency_ms=event.get("latency_ms", 0),
+        ))
+        await s.commit()
+
+
+# ---------- MCP 工具调用审计 ----------
+
+def report_tool_call(event: dict) -> None:
+    """MCP 实际调用完成后上报;本地 interrupt 审批等待不计入工具耗时。"""
+    try:
+        ctx = current_context()
+        event.setdefault("request_id", ctx.get("request_id", ""))
+        event.setdefault("user_id", ctx["user_id"])
+        event.setdefault("conversation_id", ctx["conversation_id"])
+        _submit(_insert_tool_call(dict(event)))
+    except Exception:
+        pass  # 观测失败绝不影响主链路
+
+
+async def _insert_tool_call(event: dict) -> None:
+    from app.core.db import sessionmaker
+    async with sessionmaker()() as s:
+        s.add(CxToolCall(
+            id=uuid.uuid4().hex,
+            request_id=event.get("request_id", ""),
+            user_id=event.get("user_id", ""),
+            conversation_id=event.get("conversation_id", ""),
+            server_name=event.get("server_name", ""),
+            tool_name=event.get("tool_name", ""),
+            status=event.get("status", "success"),
+            args_json=event.get("args_json", "{}"),
+            result_text=event.get("result_text", ""),
+            error_message=event.get("error_message", ""),
             latency_ms=event.get("latency_ms", 0),
         ))
         await s.commit()

@@ -13,9 +13,9 @@
                 └──verdict=="pass"──→ agent ⇄ tools → END
 
 HITL(人机回环):写操作工具内部调用 langgraph interrupt() 暂停图,
-状态由 SqliteSaver 落盘(ai-service/checkpoints.db,uvicorn 重启不丢),
-前端批准/拒绝后携带 Command(resume=决策) 从断点恢复执行
-(resume 从断点继续,不重走入口——审批恢复天然跳过守门子图)。
+状态由 AsyncPostgresSaver 落盘(PG rag-postgres 容器 ai_checkpoints 库,
+uvicorn 重启不丢,多实例可共享),前端批准/拒绝后携带 Command(resume=决策)
+从断点恢复执行(resume 从断点继续,不重走入口——审批恢复天然跳过守门子图)。
 
 三个关键机制:
 1. MessagesState 的 messages 带 reducer(累加):节点只需返回增量 {"messages": [新消息]},
@@ -26,16 +26,17 @@ HITL(人机回环):写操作工具内部调用 langgraph interrupt() 暂停图,
 import os
 import time
 
-import aiosqlite
 from langchain_core.messages import SystemMessage, ToolMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from app.agent.prompts import agent_system_prompt
 
-_CHECKPOINT_DB = os.path.join(os.path.dirname(__file__), "..", "..", "checkpoints.db")
-_checkpointer: AsyncSqliteSaver | None = None
+# checkpoint 落盘:Postgres(rag-postgres 容器 ai_checkpoints 库,多实例共享;
+# 旧单机 SQLite checkpoints.db 已废弃删除,不再读写)
+_CHECKPOINT_DB_URL = os.getenv(
+    "CHECKPOINT_DB_URL", "postgresql://rag:rag@localhost:5433/ai_checkpoints")
+_checkpointer = None
 
 # ---- 可选注入点(裸钩子,默认 None;harness 不 import 业务模块)----
 # context 快照观测器: (snapshot: dict) -> None,模型调用完成后回调;
@@ -55,15 +56,38 @@ def _est_tokens(text: str) -> int:
     return int(len(text) / 1.6)
 
 
+# 历史截断预算(估算 token):单次模型调用的 prompt 体量上限。
+# ReAct 每轮决策都重发全部历史,长会话 + 多轮工具调用会让 prompt 平方级膨胀;
+# 只裁剪发给模型的副本,checkpoint 里的完整历史不受影响
+_HISTORY_TOKEN_BUDGET = int(os.getenv("AGENT_HISTORY_TOKEN_BUDGET", "24000"))
+
+
+def trim_history(msgs: list, budget: int = _HISTORY_TOKEN_BUDGET) -> list:
+    """按估算 token 预算从最旧端丢弃历史(纯函数,只影响发给模型的副本)。
+
+    Agent 链与普通直答链共用(main.py forward_upstream)。
+    从最新消息往前累计,超预算即截断;截断点可能落在工具序列中间,
+    由此产生的悬空 tool_calls 由 _repair_dangling_tool_calls 兜底补占位。
+    至少保留最后一条消息(本轮用户输入),单条超预算也原样发送。"""
+    total = 0
+    for i in range(len(msgs) - 1, -1, -1):
+        total += _est_tokens(_message_text(msgs[i]))
+        if total > budget:
+            return msgs[min(i + 1, len(msgs) - 1):]
+    return msgs
+
+
 def _message_text(m) -> str:
     if isinstance(m.content, str):
         return m.content
     return "".join(b.get("text", "") for b in m.content if isinstance(b, dict))
 
 
-def _build_snapshot(msgs: list, resp, *, model: str, latency_ms: int) -> dict:
+def _build_snapshot(msgs: list, resp, *, model: str, latency_ms: int,
+                    truncated: int = 0) -> dict:
     """从消息构成 + usage 构建 context 快照(纯函数,无 IO)。
-    三段 token 按消息 role 归类估算;total_tokens 以模型 usage 为准。"""
+    三段 token 按消息 role 归类估算;total_tokens 以模型 usage 为准;
+    truncated 标记本轮是否发生了历史截断(预算干预已上线)。"""
     system_tokens = history_tokens = tool_tokens = 0
     rag_injected = 0
     for m in msgs:
@@ -86,17 +110,27 @@ def _build_snapshot(msgs: list, resp, *, model: str, latency_ms: int) -> dict:
         "tool_tokens": tool_tokens,
         "message_count": len(msgs),
         "rag_injected": rag_injected,
-        "truncated": 0,  # 干预能力(第二阶段)上线前恒 0
+        "truncated": truncated,
         "latency_ms": latency_ms,
     }
 
 
-async def get_checkpointer() -> AsyncSqliteSaver:
-    """全局唯一的 SQLite checkpointer(懒初始化;连接随进程生命周期)"""
+async def get_checkpointer():
+    """全局唯一的 Postgres checkpointer(懒初始化;连接池随进程生命周期)。
+    AsyncPostgresSaver.setup() 幂等建 checkpoints/checkpoint_blobs/checkpoint_writes 三表"""
     global _checkpointer
     if _checkpointer is None:
-        conn = await aiosqlite.connect(_CHECKPOINT_DB)
-        _checkpointer = AsyncSqliteSaver(conn)
+        from psycopg.rows import dict_row
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from psycopg_pool import AsyncConnectionPool
+        # 与官方 from_conn_string 同参:autocommit 供 setup() 的 CREATE INDEX
+        # CONCURRENTLY 使用(事务块内报错),dict_row 供迁移版本行按列名取值
+        pool = AsyncConnectionPool(
+            _CHECKPOINT_DB_URL, min_size=1, max_size=5, open=False,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        )
+        await pool.open()
+        _checkpointer = AsyncPostgresSaver(pool)
         await _checkpointer.setup()
     return _checkpointer
 
@@ -141,16 +175,19 @@ def make_agent(chat, tools, checkpointer=None, guardrail=None, state_schema=None
     async def agent_node(state: MessagesState): # 模型决策节点
         """模型决策节点:把目前累积的全部消息发给模型,返回模型的回复(增量)。
         系统提示(时间+业务规则)只在调用时前置,不写入图状态。
+        超预算的历史先截断再发送(只影响发送副本,checkpoint 保留全量)。
         调用完成后回调 context 快照观测器(失败静默,绝不影响主链路)。"""
+        history = trim_history(state["messages"])
         msgs = [SystemMessage(content=agent_system_prompt()),
-                *_repair_dangling_tool_calls(state["messages"])]
+                *_repair_dangling_tool_calls(history)]
         t0 = time.perf_counter()
         resp = await chat_with_tools.ainvoke(msgs) # 异步调用模型
         if _CONTEXT_OBSERVER:
             try:
                 _CONTEXT_OBSERVER(_build_snapshot(
                     msgs, resp, model=str(model_name),
-                    latency_ms=int((time.perf_counter() - t0) * 1000)))
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    truncated=int(len(history) < len(state["messages"]))))
             except Exception:
                 pass  # 观测失败绝不影响主链路
         return {"messages": [resp]} # 返回模型回复(增量)

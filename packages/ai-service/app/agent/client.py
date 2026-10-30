@@ -37,6 +37,10 @@ def build_chat(provider: dict, model: str, body: dict):
     带 request_id 时透传全链路请求 ID,网关侧落 invoke_logs 供排障关联。
     """
     extra_body = {k: body[k] for k in EXTRA_MODEL_PARAMS if k in body}
+    # 智能路由元数据(_route):随请求体透传给 Java 模型网关落 invoke_logs,
+    # 网关转发上游前会剔除,上游模型接口不可见
+    if provider.get("_route"):
+        extra_body = {**extra_body, "_route": provider["_route"]}
     default_headers = {}
     if provider.get("key"):
         default_headers["X-Channel-Key"] = provider["key"]

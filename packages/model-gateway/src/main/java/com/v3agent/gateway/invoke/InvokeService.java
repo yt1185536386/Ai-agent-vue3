@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.v3agent.gateway.auth.CurrentUser;
 import com.v3agent.gateway.common.BizException;
 import com.v3agent.gateway.ratelimit.CircuitBreaker;
+import com.v3agent.gateway.ratelimit.DailyQuota;
 import com.v3agent.gateway.ratelimit.PolicyEntity;
 import com.v3agent.gateway.ratelimit.PolicyService;
 import com.v3agent.gateway.ratelimit.RateLimiter;
@@ -18,7 +19,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -31,7 +34,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -51,23 +56,35 @@ public class InvokeService {
     private final PolicyService policyService;
     private final RateLimiter rateLimiter;
     private final CircuitBreaker circuitBreaker;
+    private final DailyQuota dailyQuota;
     private final InvokeLogRepository logRepository;
     private final RestClient restClient;
     private final HttpClient streamHttpClient;
+    private final boolean fallbackEnabled;
+    private final int fallbackMaxAttempts;
+    private final int disconnectGraceBytes;
     private final ObjectMapper mapper = new ObjectMapper();
 
     public InvokeService(ChannelService channelService,
                          PolicyService policyService,
                          RateLimiter rateLimiter,
                          CircuitBreaker circuitBreaker,
+                         DailyQuota dailyQuota,
                          InvokeLogRepository logRepository,
                          @Value("${gateway.invoke.connect-timeout-ms}") int connectTimeoutMs,
-                         @Value("${gateway.invoke.read-timeout-ms}") int readTimeoutMs) {
+                         @Value("${gateway.invoke.read-timeout-ms}") int readTimeoutMs,
+                         @Value("${gateway.invoke.fallback-enabled:true}") boolean fallbackEnabled,
+                         @Value("${gateway.invoke.fallback-max-attempts:2}") int fallbackMaxAttempts,
+                         @Value("${gateway.invoke.disconnect-grace-bytes:65536}") int disconnectGraceBytes) {
         this.channelService = channelService;
         this.policyService = policyService;
         this.rateLimiter = rateLimiter;
         this.circuitBreaker = circuitBreaker;
+        this.dailyQuota = dailyQuota;
         this.logRepository = logRepository;
+        this.fallbackEnabled = fallbackEnabled;
+        this.fallbackMaxAttempts = Math.max(1, fallbackMaxAttempts);
+        this.disconnectGraceBytes = disconnectGraceBytes;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofMillis(connectTimeoutMs));
         factory.setReadTimeout(Duration.ofMillis(readTimeoutMs));
@@ -89,47 +106,67 @@ public class InvokeService {
      */
     public JsonNode chatCompletions(CurrentUser user, ObjectNode payload, String channelKey) {
         String model = requireModel(payload);
-        ChannelEntity channel = selectChannel(user, model, channelKey);
-        TpmReservation tpm = reserveTpm(channel, user, estimateRequestTokens(payload));
+        dailyQuota.check(user.userId());
+        List<ChannelEntity> candidates = selectCandidates(user, model, channelKey);
+        Exception lastError = null;
 
-        long start = System.currentTimeMillis();
-        InvokeLogEntity logRow = newLogRow(user, channel, model);
+        for (int i = 0; i < candidates.size(); i++) {
+            ChannelEntity channel = candidates.get(i);
+            long start = System.currentTimeMillis();
+            InvokeLogEntity logRow = newLogRow(user, channel, model);
+            TpmReservation tpm = null;
+            boolean upstreamAccepted = false;
+            try {
+                applyChannelRateLimits(channel);
+                tpm = reserveTpm(channel, user, estimateRequestTokens(payload));
+                ObjectNode body = payload.deepCopy();
+                applyRoute(body, logRow);
+                if (Boolean.TRUE.equals(channel.getEnableSearch()) && !body.has("enable_search")) {
+                    body.put("enable_search", true);
+                }
+                JsonNode resp = ChannelAuth.apply(restClient.post()
+                        .uri(ChannelAuth.authUri(channel.getBaseUrl() + "/chat/completions", channel))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(body), channel)
+                        .retrieve()
+                        .body(JsonNode.class);
+                upstreamAccepted = true;
 
-        try {
-            ObjectNode body = payload.deepCopy();
-            if (Boolean.TRUE.equals(channel.getEnableSearch()) && !body.has("enable_search")) {
-                body.put("enable_search", true);
+                int promptTokens = resp == null ? 0 : resp.path("usage").path("prompt_tokens").asInt(0);
+                int completionTokens = resp == null ? 0 : resp.path("usage").path("completion_tokens").asInt(0);
+                if (promptTokens == 0 && completionTokens == 0) {
+                    promptTokens = estimateTokens(body.path("messages").toString());
+                    completionTokens = estimateTokens(resp == null ? "" : resp.path("choices").toString());
+                }
+                logRow.setPromptTokens(promptTokens);
+                logRow.setCompletionTokens(completionTokens);
+                logRow.setTotalTokens(promptTokens + completionTokens);
+                logRow.setStatus(1);
+                recordCircuit(channel, true);
+                tpm.settle(rateLimiter, logRow.getTotalTokens());
+                dailyQuota.record(user.userId(), logRow.getTotalTokens());
+                return resp;
+            } catch (Exception e) {
+                if (tpm != null) {
+                    tpm.release(rateLimiter);
+                }
+                logRow.setStatus(0);
+                logRow.setErrorMessage(truncate(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                boolean retryable = !upstreamAccepted && isRetryable(e);
+                if (retryable) {
+                    recordCircuit(channel, false);
+                }
+                lastError = e;
+                if (!retryable || i == candidates.size() - 1) {
+                    throw upstreamFailure(e);
+                }
+                log.warn("模型调用失败,切换同模型备用渠道:{} -> {},原因:{}",
+                        channel.getChannelKey(), candidates.get(i + 1).getChannelKey(), e.getMessage());
+            } finally {
+                saveLog(logRow, start);
             }
-            JsonNode resp = ChannelAuth.apply(restClient.post()
-                    .uri(ChannelAuth.authUri(channel.getBaseUrl() + "/chat/completions", channel))
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(body), channel)
-                    .retrieve()
-                    .body(JsonNode.class);
-
-            int promptTokens = resp == null ? 0 : resp.path("usage").path("prompt_tokens").asInt(0);
-            int completionTokens = resp == null ? 0 : resp.path("usage").path("completion_tokens").asInt(0);
-            if (promptTokens == 0 && completionTokens == 0) {
-                // 上游未返回 usage 时按字符数粗估,保证看板有数据
-                promptTokens = estimateTokens(body.path("messages").toString());
-                completionTokens = estimateTokens(resp == null ? "" : resp.path("choices").toString());
-            }
-            logRow.setPromptTokens(promptTokens);
-            logRow.setCompletionTokens(completionTokens);
-            logRow.setTotalTokens(promptTokens + completionTokens);
-            logRow.setStatus(1);
-            recordCircuit(channel, true);
-            tpm.settle(rateLimiter, logRow.getTotalTokens());
-            return resp;
-        } catch (Exception e) {
-            tpm.release(rateLimiter);
-            logRow.setStatus(0);
-            logRow.setErrorMessage(truncate(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
-            recordCircuit(channel, false);
-            throw BizException.badRequest("模型调用失败: " + e.getMessage());
-        } finally {
-            saveLog(logRow, start);
         }
+        throw upstreamFailure(lastError);
     }
 
     // ---------- 流式(SSE)chat completions ----------
@@ -142,57 +179,68 @@ public class InvokeService {
     public void chatCompletionsStream(CurrentUser user, ObjectNode payload, String channelKey,
                                       jakarta.servlet.http.HttpServletResponse response) throws IOException {
         String model = requireModel(payload);
-        ChannelEntity channel = selectChannel(user, model, channelKey);
-        TpmReservation tpm = reserveTpm(channel, user, estimateRequestTokens(payload));
+        dailyQuota.check(user.userId());
+        List<ChannelEntity> candidates = selectCandidates(user, model, channelKey);
 
-        long start = System.currentTimeMillis();
-        InvokeLogEntity logRow = newLogRow(user, channel, model);
-        logRow.setStream(true);
-
-        ObjectNode body = payload.deepCopy();
-        if (Boolean.TRUE.equals(channel.getEnableSearch()) && !body.has("enable_search")) {
-            body.put("enable_search", true);
-        }
-        HttpRequest request = ChannelAuth.apply(HttpRequest.newBuilder()
-                .uri(URI.create(ChannelAuth.authUri(channel.getBaseUrl() + "/chat/completions", channel))), channel)
-                .header("Content-Type", "application/json")
-                .header("Accept", "text/event-stream")
-                .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
-                .build();
-
-        final HttpResponse<InputStream> upstream;
-        try {
-            upstream = streamHttpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
-        } catch (Exception e) {
-            tpm.release(rateLimiter);
-            logRow.setStatus(0);
-            logRow.setErrorMessage(truncate("上游连接失败: " + e.getMessage()));
-            recordCircuit(channel, false);
-            saveLog(logRow, start);
-            throw BizException.badRequest("模型调用失败: 上游连接失败: " + e.getMessage());
-        }
-        if (upstream.statusCode() != 200) {
-            String errBody;
+        for (int i = 0; i < candidates.size(); i++) {
+            ChannelEntity channel = candidates.get(i);
+            long start = System.currentTimeMillis();
+            InvokeLogEntity logRow = newLogRow(user, channel, model);
+            logRow.setStream(true);
+            TpmReservation tpm = null;
+            ObjectNode body = payload.deepCopy();
+            HttpResponse<InputStream> upstream;
             try {
-                errBody = new String(upstream.body().readAllBytes(), StandardCharsets.UTF_8);
-            } catch (IOException e) {
-                errBody = "(读取上游错误体失败)";
+                applyChannelRateLimits(channel);
+                tpm = reserveTpm(channel, user, estimateRequestTokens(payload));
+                applyRoute(body, logRow);
+                if (Boolean.TRUE.equals(channel.getEnableSearch()) && !body.has("enable_search")) {
+                    body.put("enable_search", true);
+                }
+                HttpRequest request = ChannelAuth.apply(HttpRequest.newBuilder()
+                        .uri(URI.create(ChannelAuth.authUri(channel.getBaseUrl() + "/chat/completions", channel))), channel)
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "text/event-stream")
+                        .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
+                        .build();
+                upstream = streamHttpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                if (upstream.statusCode() != 200) {
+                    String errBody;
+                    try (InputStream errorStream = upstream.body()) {
+                        errBody = new String(errorStream.readAllBytes(), StandardCharsets.UTF_8);
+                    }
+                    throw new UpstreamStatusException(upstream.statusCode(), errBody);
+                }
+            } catch (Exception e) {
+                if (tpm != null) {
+                    tpm.release(rateLimiter);
+                }
+                logRow.setStatus(0);
+                logRow.setErrorMessage(truncate(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                boolean retryable = isRetryable(e);
+                if (retryable) {
+                    recordCircuit(channel, false);
+                }
+                saveLog(logRow, start);
+                if (!retryable || i == candidates.size() - 1) {
+                    throw upstreamFailure(e);
+                }
+                log.warn("流式模型连接失败,切换同模型备用渠道:{} -> {},原因:{}",
+                        channel.getChannelKey(), candidates.get(i + 1).getChannelKey(), e.getMessage());
+                continue;
             }
-            tpm.release(rateLimiter);
-            logRow.setStatus(0);
-            logRow.setErrorMessage(truncate("HTTP " + upstream.statusCode() + ": " + errBody));
-            recordCircuit(channel, false);
-            saveLog(logRow, start);
-            throw BizException.badRequest("模型调用失败 HTTP " + upstream.statusCode() + ": " + truncate(errBody));
-        }
 
-        response.setStatus(200);
-        response.setContentType(MediaType.TEXT_EVENT_STREAM_VALUE);
-        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-        response.setHeader("Cache-Control", "no-cache");
-        response.setHeader("X-Accel-Buffering", "no");
-        response.flushBuffer();
-        teeStream(upstream.body(), response.getOutputStream(), body, logRow, channel, user, tpm, start);
+            // 只有上游成功返回 200 且尚未向客户端输出时,才允许进入本条流。
+            // teeStream 一旦开始出字,后续异常只在原渠道结束,绝不再切换重放。
+            response.setStatus(200);
+            response.setContentType(MediaType.TEXT_EVENT_STREAM_VALUE);
+            response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+            response.setHeader("Cache-Control", "no-cache");
+            response.setHeader("X-Accel-Buffering", "no");
+            response.flushBuffer();
+            teeStream(upstream.body(), response.getOutputStream(), body, logRow, channel, user, tpm, start);
+            return;
+        }
     }
 
     /** 把上游 SSE 字节流原样透传给客户端,同时累积尾部文本供流末计量与 TPM 结算 */
@@ -203,6 +251,7 @@ public class InvokeService {
         StringBuilder tail = new StringBuilder();
         boolean clientAlive = true;
         boolean upstreamOk = true;
+        long bytesAfterDisconnect = 0;
         byte[] buf = new byte[8192];
         try (in) {
             int n;
@@ -213,8 +262,16 @@ public class InvokeService {
                         out.write(buf, 0, n);
                         out.flush();
                     } catch (IOException e) {
-                        // 客户端断开: 继续耗尽上游流以便拿到 usage 计量,不再写
+                        // 客户端断开: 宽限量内继续读(争取拿到流尾 usage 计量),不再写
                         clientAlive = false;
+                    }
+                } else {
+                    bytesAfterDisconnect += n;
+                    if (bytesAfterDisconnect > disconnectGraceBytes) {
+                        // 超宽限量仍未到流尾:主动中断上游,剩余 completion 不再白烧,
+                        // usage 缺失由下方粗估兜底
+                        logRow.setErrorMessage(truncate("客户端断开,超宽限量主动中断上游"));
+                        break;
                     }
                 }
             }
@@ -236,13 +293,14 @@ public class InvokeService {
         logRow.setCompletionTokens(completionTokens);
         logRow.setTotalTokens(promptTokens + completionTokens);
         logRow.setStatus(clientAlive ? 1 : 0);
-        if (!clientAlive) {
+        if (!clientAlive && logRow.getErrorMessage() == null) {
             logRow.setErrorMessage("客户端中途断开");
         }
         if (upstreamOk) {
             recordCircuit(channel, true);
         }
         tpm.settle(rateLimiter, logRow.getTotalTokens());
+        dailyQuota.record(user.userId(), logRow.getTotalTokens());
         saveLog(logRow, start);
     }
 
@@ -254,6 +312,7 @@ public class InvokeService {
         if (model.isBlank()) {
             throw BizException.badRequest("请求体缺少 model 字段");
         }
+        dailyQuota.check(user.userId());
         ChannelEntity channel = selectChannel(user, model, channelKey);
         // embedding 无输出 token,预扣成本就是输入文本估算
         TpmReservation tpm = reserveTpm(channel, user, estimateTokens(payload.path("input").toString()));
@@ -277,13 +336,16 @@ public class InvokeService {
             logRow.setStatus(1);
             recordCircuit(channel, true);
             tpm.settle(rateLimiter, tokens);
+            dailyQuota.record(user.userId(), tokens);
             return resp;
         } catch (Exception e) {
             tpm.release(rateLimiter);
             logRow.setStatus(0);
             logRow.setErrorMessage(truncate(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
-            recordCircuit(channel, false);
-            throw BizException.badRequest("Embedding 调用失败: " + e.getMessage());
+            if (isRetryable(e)) {
+                recordCircuit(channel, false);
+            }
+            throw upstreamFailure(e);
         } finally {
             saveLog(logRow, start);
         }
@@ -329,8 +391,18 @@ public class InvokeService {
         return model;
     }
 
-    /** 全局 + 用户维度限流 -> 选渠道(跳过熔断) -> 渠道维度限流 */
+    /** embeddings 等不重试路径:从候选中选首个可用渠道并执行渠道限流。 */
     private ChannelEntity selectChannel(CurrentUser user, String model, String channelKey) {
+        ChannelEntity channel = selectCandidates(user, model, channelKey).getFirst();
+        applyChannelRateLimits(channel);
+        return channel;
+    }
+
+    /**
+     * 全局 + 用户限流只执行一次,然后构造同模型候选链。
+     * 显式指定渠道也以它为首选项;可重试故障时才允许切换后续同模型渠道。
+     */
+    private List<ChannelEntity> selectCandidates(CurrentUser user, String model, String channelKey) {
         for (PolicyEntity policy : policyService.rateLimitPolicies()) {
             switch (policy.getTargetType()) {
                 case PolicyEntity.TARGET_GLOBAL -> rateLimiter.acquireOrThrow(policy, null);
@@ -339,36 +411,110 @@ public class InvokeService {
                         rateLimiter.acquireOrThrow(policy, user.username());
                     }
                 }
-                default -> { /* CHANNEL 维度在选定渠道后判定 */ }
+                default -> { /* CHANNEL 维度在实际尝试渠道时判定 */ }
             }
         }
 
-        ChannelEntity channel;
+        List<ChannelEntity> configured = new ArrayList<>();
         if (channelKey != null && !channelKey.isBlank()) {
-            channel = channelService.findEnabledByKey(channelKey);
-            if (isCircuitOpen(channel)) {
-                throw BizException.badRequest("渠道[" + channel.getName() + "]已熔断,请稍后重试");
-            }
-            if (!ChannelService.parseModels(channel.getModels()).contains(model)) {
-                log.warn("渠道[{}]的模型列表未声明[{}],仍按指定渠道转发", channelKey, model);
+            configured.add(channelService.findEnabledByKey(channelKey));
+            if (fallbackEnabled) {
+                configured.addAll(channelService.findForModel(model));
             }
         } else {
-            List<ChannelEntity> candidates = channelService.findForModel(model).stream()
-                    .filter(c -> !isCircuitOpen(c))
-                    .toList();
-            if (candidates.isEmpty()) {
-                throw BizException.notFound("没有可用渠道支持模型[" + model + "](可能已熔断或未配置)");
-            }
-            channel = candidates.getFirst();
+            configured.addAll(channelService.findForModel(model));
+        }
+        if (configured.isEmpty()) {
+            throw BizException.notFound("没有可用渠道支持模型[" + model + "]");
         }
 
+        // 按 id 去重且保持优先级:显式渠道 > channels.priority。
+        Map<String, ChannelEntity> unique = new LinkedHashMap<>();
+        for (ChannelEntity candidate : configured) {
+            unique.putIfAbsent(candidate.getId(), candidate);
+        }
+        List<ChannelEntity> available = unique.values().stream()
+                .filter(c -> !isCircuitOpen(c))
+                .toList();
+        if (available.isEmpty()) {
+            throw BizException.circuitOpen("支持模型[" + model + "]的渠道均已熔断,请稍后重试");
+        }
+        int limit = fallbackEnabled ? Math.min(fallbackMaxAttempts, available.size()) : 1;
+        return available.subList(0, limit);
+    }
+
+    private void applyChannelRateLimits(ChannelEntity channel) {
         for (PolicyEntity policy : policyService.rateLimitPolicies()) {
             if (PolicyEntity.TARGET_CHANNEL.equals(policy.getTargetType())
                     && (policy.getTargetKey() == null || policy.getTargetKey().equals(channel.getId()))) {
                 rateLimiter.acquireOrThrow(policy, channel.getId());
             }
         }
-        return channel;
+    }
+
+    /** 上游非 2xx,保留真实状态供重试分类与响应映射。 */
+    private static final class UpstreamStatusException extends RuntimeException {
+        private final int status;
+
+        UpstreamStatusException(int status, String body) {
+            super("HTTP " + status + ": " + body);
+            this.status = status;
+        }
+    }
+
+    /** 仅连接/超时/限流/部分 5xx 可重试;业务 4xx、401、403 不切换渠道。 */
+    static boolean isRetryable(Throwable error) {
+        Throwable current = error;
+        for (int depth = 0; current != null && depth < 8; depth++) {
+            if (current instanceof ResourceAccessException || current instanceof IOException) {
+                return true;
+            }
+            if (current instanceof UpstreamStatusException e) {
+                return retryableStatus(e.status);
+            }
+            if (current instanceof RestClientResponseException e) {
+                return retryableStatus(e.getStatusCode().value());
+            }
+            if (current instanceof BizException e) {
+                return retryableStatus(e.getHttpStatus());
+            }
+            if (current.getCause() == current) {
+                break;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private static boolean retryableStatus(int status) {
+        return status == 408 || status == 429 || status == 500
+                || status == 502 || status == 503 || status == 504;
+    }
+
+    private static int upstreamStatus(Throwable error) {
+        if (error instanceof UpstreamStatusException e) {
+            return e.status;
+        }
+        if (error instanceof RestClientResponseException e) {
+            return e.getStatusCode().value();
+        }
+        if (error instanceof BizException e) {
+            return e.getHttpStatus();
+        }
+        return 502;
+    }
+
+    private static BizException upstreamFailure(Throwable error) {
+        if (error instanceof BizException e) {
+            return e;
+        }
+        if (error instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+        }
+        int status = error == null ? 503 : upstreamStatus(error);
+        String message = error == null ? "没有可用模型渠道"
+                : error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+        return new BizException(status, status, "模型调用失败: " + message);
     }
 
     private InvokeLogEntity newLogRow(CurrentUser user, ChannelEntity channel, String model) {
@@ -381,6 +527,28 @@ public class InvokeService {
         // 全链路请求 ID(RequestIdFilter 已放入 MDC),与 NestJS/ai-service 日志按 id 关联
         logRow.setRequestId(org.slf4j.MDC.get("requestId"));
         return logRow;
+    }
+
+    /**
+     * 智能路由元数据落日志: ai-service 在请求体里注入内部字段 _route
+     * (mode/chain/layer/reason),读出后写入 invoke_logs,并从转发体中移除 ——
+     * 上游模型接口不应看到内部字段。embeddings 等路径无 _route,自然跳过。
+     */
+    private void applyRoute(ObjectNode body, InvokeLogEntity logRow) {
+        JsonNode route = body.remove("_route");
+        if (route == null || !route.isObject()) {
+            return;
+        }
+        logRow.setRouteMode(truncate16(route.path("mode").asText(null)));
+        logRow.setRouteChain(truncate16(route.path("chain").asText(null)));
+        logRow.setRouteLayer(truncate16(route.path("layer").asText(null)));
+        String reason = route.path("reason").asText(null);
+        logRow.setRouteReason(reason == null ? null
+                : reason.substring(0, Math.min(200, reason.length())));
+    }
+
+    private String truncate16(String s) {
+        return s == null ? null : s.substring(0, Math.min(16, s.length()));
     }
 
     private void saveLog(InvokeLogEntity logRow, long start) {
@@ -538,8 +706,16 @@ public class InvokeService {
         }
     }
 
+    /** query 认证渠道的 api-key 会随异常堆栈里的 URI 出现,入库前必须脱敏 */
+    private static final Pattern API_KEY_PARAM =
+            Pattern.compile("([?&]api-key=)[^&\\s]+", Pattern.CASE_INSENSITIVE);
+
     private String truncate(String s) {
-        return s == null ? null : s.substring(0, Math.min(2000, s.length()));
+        if (s == null) {
+            return null;
+        }
+        String masked = API_KEY_PARAM.matcher(s).replaceAll("$1***");
+        return masked.substring(0, Math.min(2000, masked.length()));
     }
 
     /** 粗略估算: 英文约 4 字符/token,中文按 1.5 字符/token 折算 */

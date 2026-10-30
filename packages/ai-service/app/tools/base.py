@@ -14,10 +14,18 @@ from langchain_core.tools import tool
 async def get_weather(city: str) -> str:
     """当用户询问某个城市的实时天气时调用。
     city: 中文城市名,如 "北京"、"上海"、"杭州"。不要传省份或国家。"""
+    # 服务地址以 external_tool 表 weather 行为准(免鉴权工具,无 key);缺配置回退默认
+    base_url = "https://wttr.in"
+    try:
+        from app.core.secrets import get_external_tool
+        cfg = get_external_tool("weather")
+        base_url = (cfg.get("base_url") or base_url).rstrip("/")
+    except RuntimeError:
+        pass
     try:
         async with httpx.AsyncClient(timeout=10.0) as c:
             resp = await c.get(
-                f"https://wttr.in/{city}",
+                f"{base_url}/{city}",
                 params={"format": "j1", "lang": "zh"},
             )
         if resp.status_code != 200:
@@ -86,20 +94,27 @@ async def query_bus_route(line: str, city: str) -> str:
     """当用户询问某条公交车/地铁线路的信息(途经站点、首末班时间、票价)时调用。
     line: 线路名,如 "118路"、"地铁2号线"。city: 中文城市名,如 "长沙"。
     注意:本工具只查单条线路的站点信息;用户问"从A到B怎么坐车"时不要用。"""
-    api_key = os.getenv("AMAP_API_KEY")
-    if not api_key:
-        return ("公交查询功能未配置高德 AMAP_API_KEY,"
-                "请提示管理员到高德开放平台(lbs.amap.com)申请 Web 服务 key"
-                "并写入 ai-service/.env 后重启服务")
+    # 高德配置(key/base_url/超时)以 external_tool 表 amap 行为唯一权威(密钥零落码)
+    amap_base = "https://restapi.amap.com"
+    timeout_s = 10.0
+    try:
+        from app.core.secrets import get_external_tool
+        cfg = get_external_tool("amap")
+        api_key = cfg.get("api_key", "")
+        amap_base = (cfg.get("base_url") or amap_base).rstrip("/")
+        timeout_s = (cfg.get("timeout_ms") or 10000) / 1000
+    except RuntimeError as e:
+        return (f"公交查询功能未获取到高德配置:{e},"
+                f"请提示管理员在 ai_agent.external_tool 表配置并启用 amap 行")
 
     def fmt_time(t: str) -> str:
         # 高德返回 "0600"/"2230" 格式,转成 "06:00"
         return f"{t[:2]}:{t[2:]}" if t and len(t) == 4 else (t or "未知")
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as c:
+        async with httpx.AsyncClient(timeout=timeout_s) as c:
             resp = await c.get(
-                "https://restapi.amap.com/v3/bus/linename",
+                f"{amap_base}/v3/bus/linename",
                 params={
                     "key": api_key, "city": city,
                     "keywords": line, "extensions": "all",

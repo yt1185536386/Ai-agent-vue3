@@ -10,7 +10,37 @@ import { requestIdMiddleware } from './common/request-id.middleware';
 // 无论从哪个 cwd 启动,都读取 NestJS 目录下的 .env
 dotenvConfig({ path: path.resolve(__dirname, '../.env') });
 
+/**
+ * 启动密钥校验:JWT_SECRET 与 NESTJS_SERVICE_KEY 是身份伪造的两把总钥匙
+ * (JWT 签发 + 服务间自报用户身份)。缺失/已知占位符时生产拒绝启动,
+ * 开发环境打印警告;过短仅警告。
+ */
+function assertSecrets() {
+  const placeholders = new Set([
+    '',
+    'your-jwt-secret-key-change-in-production',
+    'internal-service-key-between-nestjs-and-ai-service',
+    'generate-a-random-secret-here',
+  ]);
+  const isProd = process.env.NODE_ENV === 'production';
+  const check = (name: string) => {
+    const value = process.env[name] ?? '';
+    if (placeholders.has(value)) {
+      const msg = `${name} 未配置或仍是示例占位符,请生成 ≥32 字符随机密钥(如 openssl rand -hex 32)`;
+      if (isProd) {
+        throw new Error(msg);
+      }
+      console.warn(`[安全警告] ${msg}(开发环境放行,生产将拒绝启动)`);
+    } else if (value.length < 32) {
+      console.warn(`[安全警告] ${name} 长度不足 32 字符,建议更换为高强度随机值`);
+    }
+  };
+  check('JWT_SECRET');
+  check('NESTJS_SERVICE_KEY');
+}
+
 async function bootstrap() {
+  assertSecrets();
   // 关闭默认 bodyParser(默认 JSON 上限 100KB,装不下 base64 图片)
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bodyParser: false,

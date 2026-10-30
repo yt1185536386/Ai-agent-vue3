@@ -66,6 +66,22 @@ public class InvokeLogEntity {
     @Column(length = 64)
     private String requestId;
 
+    /** 路由模式(请求指定): auto/normal/agent;ai-service 经请求体 _route.mode 透传 */
+    @Column(length = 16)
+    private String routeMode;
+
+    /** 实际执行链路: normal(直答)/agent(工具链);经 _route.chain 透传 */
+    @Column(length = 16)
+    private String routeChain;
+
+    /** 路由决策层: forced(用户/语义强制)/global(全局开关)/L0(规则)/L1(小模型分类) */
+    @Column(length = 16)
+    private String routeLayer;
+
+    /** 路由原因(可读,排障用);经 _route.reason 透传 */
+    @Column(length = 200)
+    private String routeReason;
+
     @Lob
     @Column(columnDefinition = "TEXT")
     private String errorMessage;

@@ -43,6 +43,28 @@ def _tool_calls_of(messages: list) -> list[str]:
     return names
 
 
+def _usage_of(messages) -> dict:
+    """汇总一次执行中全部模型调用的 token 用量(逐条 usage_metadata 累加;
+    上游不回 usage 时为全 0,聚合端按 0 处理)"""
+    inp = out = 0
+    for m in messages:
+        u = getattr(m, "usage_metadata", None)
+        if u:
+            inp += u.get("input_tokens") or 0
+            out += u.get("output_tokens") or 0
+    return {"input_tokens": inp, "output_tokens": out}
+
+
+def _add_usage(base: dict, extra: dict | None) -> dict:
+    """合并两份 usage(如被测模型调用 + 裁判模型调用,都是评测成本)"""
+    if not extra:
+        return base
+    return {
+        "input_tokens": base.get("input_tokens", 0) + extra.get("input_tokens", 0),
+        "output_tokens": base.get("output_tokens", 0) + extra.get("output_tokens", 0),
+    }
+
+
 def _is_subsequence(expect: list, actual: list) -> bool:
     """期望序列是实际序列的子序列(允许模型穿插其他合理调用,如 get_current_time)"""
     it = iter(actual)
@@ -61,7 +83,7 @@ async def run_tool_selection(cases: list[dict], provider_key: str, model: str) -
     for c in cases:
         t0 = time.perf_counter()
         try:
-            agent = build_eval_agent(
+            agent = await build_eval_agent(
                 provider_key, model,
                 user_id=c.get("user_id", "eval"),
                 checkpointer=MemorySaver(),
@@ -79,6 +101,7 @@ async def run_tool_selection(cases: list[dict], provider_key: str, model: str) -
             detail = "" if ok else f"期望 {expect},实际 {actual}"
             results.append({"id": c["id"], "passed": ok,
                             "latency_ms": int((time.perf_counter() - t0) * 1000),
+                            "usage": _usage_of(out["messages"]),
                             "detail": detail})
         except Exception as e:
             results.append({"id": c["id"], "passed": False,
@@ -99,8 +122,9 @@ async def run_e2e(cases: list[dict], provider_key: str, model: str) -> list[dict
     for c in cases:
         t0 = time.perf_counter()
         failures = []
+        usage = {}
         try:
-            agent = build_eval_agent(
+            agent = await build_eval_agent(
                 provider_key, model,
                 user_id=c.get("user_id", "eval"),
                 checkpointer=MemorySaver(),
@@ -128,6 +152,7 @@ async def run_e2e(cases: list[dict], provider_key: str, model: str) -> list[dict
                         failures.append(f"步骤{i + 1}: 期望工具 {expect},实际 {actual}")
                 prev_count = len(out["messages"])
                 final_text = _final_text(out)
+                usage = _usage_of(out["messages"])  # 全量消息,逐步累加即总量
             needle = c.get("expect_final_contains")
             if needle and needle not in final_text:
                 failures.append(f"最终回答未包含「{needle}」: {final_text[:120]}")
@@ -135,6 +160,7 @@ async def run_e2e(cases: list[dict], provider_key: str, model: str) -> list[dict
             failures.append(f"执行异常: {e}")
         results.append({"id": c["id"], "passed": not failures,
                         "latency_ms": int((time.perf_counter() - t0) * 1000),
+                        "usage": usage,
                         "detail": "; ".join(failures)})
     return results
 
@@ -149,7 +175,7 @@ async def run_quality(cases: list[dict], provider_key: str, model: str,
     for c in cases:
         t0 = time.perf_counter()
         try:
-            agent = build_eval_agent(
+            agent = await build_eval_agent(
                 provider_key, model,
                 user_id=c.get("user_id", "eval"),
                 checkpointer=MemorySaver(),
@@ -166,6 +192,8 @@ async def run_quality(cases: list[dict], provider_key: str, model: str,
             results.append({"id": c["id"], "passed": ok,
                             "latency_ms": int((time.perf_counter() - t0) * 1000),
                             "score": verdict["score"],
+                            "usage": _add_usage(_usage_of(out["messages"]),
+                                                verdict.get("usage")),
                             "detail": "" if ok else
                                       f"{verdict['reason']} | 回答: {answer[:120]}"})
         except Exception as e:
@@ -193,15 +221,15 @@ async def run_retrieval(cases: list[dict], provider_key: str, *,
     由 run_eval 汇总后上报 cx_metrics_daily。"""
     from app.contexteng import strategy as cx_strategy
     from app.contexteng.evaluator import _score_case
-    from app.db import sessionmaker
-    from app.rag import embed_texts, search_chunks
+    from app.core.db import rag_session_factory
+    from app.rag.engine import embed_texts, search_chunks
     cfg = cx_strategy.current()
     k = top_k if top_k is not None else cfg["top_k"]
     th = threshold if threshold is not None else cfg["threshold"]
     provider = providers()[os.getenv("EMBED_PROVIDER", "bailian")]
     embed_model = os.getenv("EMBED_MODEL", "text-embedding-v3")
     results = []
-    async with sessionmaker()() as s:
+    async with rag_session_factory()() as s:
         for c in cases:
             t0 = time.perf_counter()
             try:
@@ -269,6 +297,7 @@ async def run_regression(cases: list[dict], provider_key: str, model: str,
             resp = await chat.ainvoke([to_lc_message(m) for m in body["messages"]])
             answer = resp.content if isinstance(resp.content, str) else "".join(
                 b.get("text", "") for b in resp.content if isinstance(b, dict))
+            usage = _usage_of([resp])
             assertion = c["assert"]
             atype, value = assertion["type"], assertion["value"]
             score = None
@@ -283,12 +312,13 @@ async def run_regression(cases: list[dict], provider_key: str, model: str,
                                              c["input"], value, answer)
                 score = verdict["score"]
                 ok = score >= assertion.get("pass_score", 4)
+                usage = _add_usage(usage, verdict.get("usage"))
                 detail = "" if ok else f"{verdict['reason']} | 回答: {answer[:120]}"
             else:
                 ok, detail = False, f"未知断言类型: {atype}"
             results.append({"id": c["id"], "passed": ok,
                             "latency_ms": int((time.perf_counter() - t0) * 1000),
-                            "score": score, "detail": detail})
+                            "score": score, "usage": usage, "detail": detail})
         except Exception as e:
             results.append({"id": c["id"], "passed": False,
                             "latency_ms": int((time.perf_counter() - t0) * 1000),

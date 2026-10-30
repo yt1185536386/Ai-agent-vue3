@@ -9,7 +9,8 @@ REPORTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 def print_suite_report(suite: str, results: list[dict]) -> dict:
     """打印单个套件的明细与汇总,返回汇总 dict。
 
-    results 元素:{id, passed, latency_ms, detail(失败原因或评分说明), extra?}"""
+    results 元素:{id, passed, latency_ms, detail(失败原因或评分说明),
+                  usage?(token 用量 {input_tokens, output_tokens}), extra?}"""
     passed = sum(1 for r in results if r["passed"])
     total = len(results)
     print(f"\n{'=' * 16} {suite} {'=' * 16}")
@@ -23,8 +24,14 @@ def print_suite_report(suite: str, results: list[dict]) -> dict:
             print(f"       └─ {r['detail']}")
     rate = (passed / total * 100) if total else 0.0
     print(f"--- {suite}: {passed}/{total} 通过 ({rate:.0f}%) ---")
+    # token 消耗汇总(embedding 不计:检索套件只测召回,上游不回 usage)
+    tok_in = sum((r.get("usage") or {}).get("input_tokens", 0) for r in results)
+    tok_out = sum((r.get("usage") or {}).get("output_tokens", 0) for r in results)
+    if tok_in or tok_out:
+        print(f"--- {suite} token 消耗: 输入 {tok_in:,} / 输出 {tok_out:,} ---")
     return {"suite": suite, "passed": passed, "total": total,
-            "pass_rate": round(rate, 1), "results": results}
+            "pass_rate": round(rate, 1), "results": results,
+            "tokens": {"input": tok_in, "output": tok_out}}
 
 
 def save_report(summaries: list[dict], model: str, meta: dict | None = None) -> str:
@@ -40,6 +47,10 @@ def save_report(summaries: list[dict], model: str, meta: dict | None = None) -> 
         "overall": {
             "passed": sum(s["passed"] for s in summaries),
             "total": sum(s["total"] for s in summaries),
+            "tokens": {
+                "input": sum((s.get("tokens") or {}).get("input", 0) for s in summaries),
+                "output": sum((s.get("tokens") or {}).get("output", 0) for s in summaries),
+            },
         },
     }
     with open(path, "w", encoding="utf-8") as f:
@@ -68,7 +79,7 @@ async def _upload_in_process(summaries: list[dict], stat_date: str | None) -> li
     done = []
     try:
         from app.contexteng import evaluator
-        from app.db import sessionmaker
+        from app.core.db import sessionmaker
         for s in summaries:
             if s["suite"] == "retrieval":
                 agg = s.get("retrieval") or {}

@@ -27,7 +27,9 @@ export class PermissionGuard implements CanActivate {
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
     const req = ctx.switchToHttp().getRequest();
-    const payload = req.user as { userId?: string } | undefined;
+    const payload = req.user as
+      | { userId?: string; iat?: number }
+      | undefined;
     // @Public 路由:JwtAuthGuard 已放行,无 JWT payload
     if (!payload?.userId) return true;
 
@@ -36,6 +38,15 @@ export class PermissionGuard implements CanActivate {
       throw new UnauthorizedException('用户不存在');
     }
     const { user, codes } = ctxData;
+    // 改密后旧 JWT 立即失效:签发时间早于最近改密时间则拒绝
+    // (X-Service-Key 模拟身份无 iat,自然跳过)
+    if (
+      payload.iat &&
+      user.passwordChangedAt &&
+      payload.iat * 1000 < user.passwordChangedAt.getTime()
+    ) {
+      throw new UnauthorizedException('密码已修改,请重新登录');
+    }
     if (user.status !== 1) {
       throw new ForbiddenException('账号已被禁用');
     }

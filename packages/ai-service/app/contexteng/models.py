@@ -90,6 +90,36 @@ class CxEvalCase(Base):
         DateTime, default=datetime.utcnow, comment="UTC 创建时间")
 
 
+class CxToolCall(Base):
+    """第三方 MCP 工具调用审计:只记录脱敏摘要,不作为业务执行凭证。"""
+
+    __tablename__ = "cx_tool_calls"
+    __table_args__ = {"comment": "MCP 工具调用审计:用户/会话/请求/耗时/结果摘要"}
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="调用事件 ID(uuid hex)")
+    request_id: Mapped[str] = mapped_column(
+        String(64), index=True, default="", comment="NestJS 全链路 Request ID")
+    user_id: Mapped[str] = mapped_column(
+        String(64), index=True, default="", comment="NestJS 用户 ID,逻辑关联不建 FK")
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), index=True, default="", comment="会话 ID,adhoc 为空")
+    server_name: Mapped[str] = mapped_column(
+        String(128), index=True, default="", comment="MCP Server 配置名")
+    tool_name: Mapped[str] = mapped_column(
+        String(128), index=True, default="", comment="Server 原始工具名,不是冲突时的展示别名")
+    status: Mapped[str] = mapped_column(
+        String(16), index=True, default="success", comment="success / error")
+    args_json: Mapped[str] = mapped_column(
+        Text, default="{}", comment="脱敏并截断后的调用参数 JSON,不记录密钥")
+    result_text: Mapped[str] = mapped_column(
+        Text, default="", comment="截断后的工具结果摘要,完整结果只回模型")
+    error_message: Mapped[str] = mapped_column(
+        Text, default="", comment="调用异常摘要,成功时为空")
+    latency_ms: Mapped[int] = mapped_column(default=0, comment="实际 MCP 调用耗时,不含本地审批等待")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, index=True, comment="UTC 调用完成时间")
+
+
 class CxMetricsDaily(Base):
     """Context 指标日聚合"""
 

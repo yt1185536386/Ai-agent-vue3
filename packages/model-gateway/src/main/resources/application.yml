@@ -45,12 +45,38 @@ gateway:
     allowed-origins: ${CORS_ORIGINS:http://localhost:26012,http://localhost:26013}
   jwt:
     # 只校验 NestJS 签发的 JWT(共享密钥),本网关不签发,故无过期时间配置
-    secret: ${JWT_SECRET:model-gateway-dev-secret-key-please-change-in-prod}
+    # 不提供默认密钥:缺失时 JwtUtil 拒绝启动(默认密钥进仓库 = 人人可伪造管理端 token)
+    secret: ${JWT_SECRET:}
+  crypto:
+    # 渠道 apiKey 加密主密钥(32 字节 Base64,生成: openssl rand -base64 32)
+    # 未配置时密钥保持明文存储并告警,生产环境必须配置
+    encryption-key: ${GATEWAY_API_KEY_ENCRYPTION_KEY:}
   invoke:
     connect-timeout-ms: 5000
     read-timeout-ms: 60000
+    # 同模型故障转移:仅连接/超时/408/429/部分5xx,流式仅输出前切换
+    fallback-enabled: ${MODEL_FALLBACK_ENABLED:true}
+    # 含主渠道在内的最大尝试数;默认主渠道 + 1 个备用渠道
+    fallback-max-attempts: ${MODEL_FALLBACK_MAX_ATTEMPTS:2}
+    # 客户端断开后继续读上游流的宽限量(字节,争取拿到流尾 usage);
+    # 超过即主动中断上游,剩余 completion 不再白烧,用量按粗估落库
+    disconnect-grace-bytes: ${DISCONNECT_GRACE_BYTES:65536}
+  quota:
+    # 用户级日 token 预算(按自然日重置,0=关闭);与分钟级 TPM 互补防单日累计失控
+    daily-tokens-per-user: ${DAILY_TOKENS_PER_USER:0}
   seed:
     enabled: true        # 首次启动写入 admin 账号 / 示例渠道 / 演示调用日志
+nest:
+  # NestJS internal 鉴权接口地址(见 NestAuthClient)
+  base-url: ${NEST_BASE_URL:http://localhost:26011}
+  # 鉴权快照缓存 TTL(ms):权限写操作在 NestJS 侧,靠 TTL 收敛最终一致
+  auth-cache-ttl-ms: ${NEST_AUTH_CACHE_TTL_MS:60000}
+  # NestJS 不可达时是否降级复用过期快照(提升管理面可用性;false 则快速失败默认拒绝)
+  auth-stale-on-error: ${NEST_AUTH_STALE_ON_ERROR:true}
+  # 降级快照的最大陈旧时长(ms):超过即拒绝放行,防已撤权用户长时间通行
+  auth-stale-max-age-ms: ${NEST_AUTH_STALE_MAX_AGE_MS:300000}
+  # 快照缓存条目上限(LRU 驱逐,防膨胀)
+  auth-cache-max-entries: ${NEST_AUTH_CACHE_MAX_ENTRIES:10000}
 
 logging:
   level:

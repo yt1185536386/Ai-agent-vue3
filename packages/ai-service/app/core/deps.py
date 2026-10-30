@@ -95,6 +95,9 @@ def require_perm(code: str):
             raise HTTPException(401, "登录已过期,请重新登录")
         except jwt.InvalidTokenError:
             raise HTTPException(401, "无效访问凭证")
+        # refresh token(30d)不能当 access token 用;无 type 的旧 token 放行,自然过期
+        if payload.get("type") not in (None, "access"):
+            raise HTTPException(401, "凭证类型错误,请使用 access token")
         user_id = payload.get("sub")
         if not user_id:
             raise HTTPException(401, "无效访问凭证")

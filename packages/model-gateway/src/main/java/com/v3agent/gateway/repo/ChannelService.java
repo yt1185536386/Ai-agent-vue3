@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.v3agent.gateway.common.BizException;
+import com.v3agent.gateway.crypto.ApiKeyEncryptionService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -22,21 +23,25 @@ public class ChannelService {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final ChannelRepository channelRepository;
+    private final ApiKeyEncryptionService encryptionService;
 
     public List<ChannelEntity> listAll() {
         return channelRepository.findAll().stream()
                 .sorted(Comparator.comparing(ChannelEntity::getPriority))
+                .map(this::decrypt)
                 .toList();
     }
 
     public ChannelEntity findById(String id) {
-        return channelRepository.findById(id)
-                .orElseThrow(() -> BizException.notFound("渠道不存在"));
+        return decrypt(channelRepository.findById(id)
+                .orElseThrow(() -> BizException.notFound("渠道不存在")));
     }
 
     /** 启用的渠道,按优先级排序(模型调用调度用) */
     public List<ChannelEntity> listEnabled() {
-        return channelRepository.findByStatusOrderByPriorityAsc(1);
+        return channelRepository.findByStatusOrderByPriorityAsc(1).stream()
+                .map(this::decrypt)
+                .toList();
     }
 
     /** 找出支持指定模型的启用渠道 */
@@ -48,8 +53,8 @@ public class ChannelService {
 
     /** 按渠道 key 查找(X-Channel-Key 头指定),要求渠道启用 */
     public ChannelEntity findEnabledByKey(String channelKey) {
-        ChannelEntity c = channelRepository.findByChannelKey(channelKey)
-                .orElseThrow(() -> BizException.notFound("渠道不存在: " + channelKey));
+        ChannelEntity c = decrypt(channelRepository.findByChannelKey(channelKey)
+                .orElseThrow(() -> BizException.notFound("渠道不存在: " + channelKey)));
         if (!Integer.valueOf(1).equals(c.getStatus())) {
             throw BizException.badRequest("渠道已禁用: " + channelKey);
         }
@@ -65,21 +70,56 @@ public class ChannelService {
 
     @Transactional
     public ChannelEntity update(String id, ChannelRequest req) {
-        ChannelEntity c = findById(id);
+        ChannelEntity c = findRaw(id);
         apply(c, req);
         return channelRepository.save(c);
     }
 
     @Transactional
     public ChannelEntity changeStatus(String id, int status) {
-        ChannelEntity c = findById(id);
+        ChannelEntity c = findRaw(id);
         c.setStatus(status);
         return channelRepository.save(c);
     }
 
     @Transactional
     public void delete(String id) {
-        channelRepository.delete(findById(id));
+        channelRepository.delete(findRaw(id));
+    }
+
+    /** 不解密的原始查询(changeStatus/delete 等不接触 apiKey 的路径用,避免无谓解密) */
+    private ChannelEntity findRaw(String id) {
+        return channelRepository.findById(id)
+                .orElseThrow(() -> BizException.notFound("渠道不存在"));
+    }
+
+    /**
+     * 把实体 apiKey 从加密存储态还原为明文,返回脱离持久化上下文的副本。
+     * 必须拷贝:直接改 JPA 托管实体字段会被 dirty checking 在事务提交时把明文 flush 回库。
+     */
+    private ChannelEntity decrypt(ChannelEntity c) {
+        String key = c.getApiKey();
+        if (!encryptionService.isEncrypted(key)) {
+            return c;
+        }
+        ChannelEntity copy = new ChannelEntity();
+        copy.setId(c.getId());
+        copy.setName(c.getName());
+        copy.setChannelKey(c.getChannelKey());
+        copy.setProvider(c.getProvider());
+        copy.setUpstreamFormat(c.getUpstreamFormat());
+        copy.setAuthType(c.getAuthType());
+        copy.setBaseUrl(c.getBaseUrl());
+        copy.setApiKey(encryptionService.decrypt(key));
+        copy.setModels(c.getModels());
+        copy.setEnableSearch(c.getEnableSearch());
+        copy.setSupportsTools(c.getSupportsTools());
+        copy.setPriority(c.getPriority());
+        copy.setStatus(c.getStatus());
+        copy.setRemark(c.getRemark());
+        copy.setCreatedAt(c.getCreatedAt());
+        copy.setUpdatedAt(c.getUpdatedAt());
+        return copy;
     }
 
     private void apply(ChannelEntity c, ChannelRequest req) {
@@ -91,7 +131,8 @@ public class ChannelService {
         c.setAuthType(req.authType() == null || req.authType().isBlank()
                 ? ChannelAuth.BEARER : req.authType().trim());
         c.setBaseUrl(req.baseUrl().replaceAll("/+$", ""));
-        c.setApiKey(req.apiKey());
+        // 入库前加密(幂等:已是密文不重复加密;未配置主密钥时保持明文并告警)
+        c.setApiKey(encryptionService.encrypt(req.apiKey()));
         c.setModels(writeModels(req.models()));
         c.setEnableSearch(Boolean.TRUE.equals(req.enableSearch()));
         c.setSupportsTools(Boolean.TRUE.equals(req.supportsTools()));

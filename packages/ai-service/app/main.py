@@ -12,14 +12,19 @@ AI 服务层(FastAPI + LangChain Agent + 会话持久化 + RAG)。
 
     [启动] lifespan(建 HTTP 客户端/建表/加载模型来源/装配观测)
        ↓
-    [入口] chat_completions(鉴权 → 选模型来源 → 预处理 → 分流)
-       ├─ Agent 分支(tools/use_agent): run_agent
+    [入口] chat_completions(鉴权 → 选模型来源 → 智能路由 → 预处理 → 分流)
+       ├─ 路由到 Agent 链: run_agent
        │     ├─ _fork_for_regenerate   regenerate 时间旅行分叉
        │     ├─ run_agent_stream       流式 ReAct 循环(agent 包)
        │     ├─ run_agent_non_stream   非流式 ReAct 循环(agent 包)
        │     └─ persist_*              双轨落库(persistence 包)
-       └─ 直答分支: forward_upstream
+       └─ 路由到普通链: forward_upstream
              └─ build_chat             纯模型调用(agent 包)
+
+    智能路由(agent/router.py):每次请求只执行一条链路。auto 模式下
+    L0 规则 / L1 小模型分类决定链路,用户可强制 normal/agent,
+    全局 ROUTE_MODE 环境变量支持一键回滚;决策经 SSE route 事件 /
+    响应 route 字段返回前端,并随请求体(_route)由 Java 网关落 invoke_logs。
 
     [旁路] /v1/conversations* 会话 CRUD → /v1/documents* 文档与 RAG → /v1/asr* 语音
 """
@@ -39,6 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from langgraph.types import Command
 
 from app.agent import (
+    RouteDecision,
     build_agent,
     build_chat,
     completion_payload,
@@ -46,24 +52,32 @@ from app.agent import (
     init_observability,
     mark_content_format,
     preprocess,
+    resolve_route,
     run_agent_non_stream,
     run_agent_stream,
     sse_event as sse_event_bytes,
     to_lc_message,
+    trim_history,
 )
 from app.core.db import (
     count_messages,
-    create_conv, create_tables, delete_conv,
-    get_session, init_db, insert_message, list_user_convs,
+    create_conv, create_rag_tables, create_tables, delete_conv,
+    get_rag_session, get_session, init_db, init_rag_db,
+    insert_message, list_user_convs,
+    rag_session_factory, set_storage,
     serialize_conv, serialize_msg, sessionmaker,
 )
 from app.core.deps import require_service_key
 from app.providers.registry import PROVIDERS, get_provider, refresh_providers
+from app.persistence import approval as approval_store
 from app.persistence.display import (
     get_owned_conv, load_display_history,
     persist_assistant_message, persist_user_message, truncate_display,
 )
-from app.rag.engine import Document, ingest_document, search_chunks, embed_texts
+from app.rag.engine import (
+    chunk_class, document_class, emb_value,
+    embed_texts, ingest_document, search_chunks,
+)
 
 # 注册 pe_*/cx_* 表到 Base.metadata(create_tables 建表用)
 import app.prompteng.models  # noqa: F401
@@ -99,11 +113,46 @@ NESTJS_SERVICE_KEY = os.getenv("NESTJS_SERVICE_KEY")
 # ============================================================
 
 
+def _validate_service_key() -> None:
+    """启动时校验内部服务密钥强度。
+
+    NESTJS_SERVICE_KEY 是全链路服务间唯一凭证,弱值/占位符 = 任意用户身份
+    可伪造(用户身份仅靠 X-User-Id 头自报)。缺失或已知占位符时:
+    生产(APP_ENV=production)直接拒绝启动,开发环境打印警告放行。"""
+    key = os.getenv("NESTJS_SERVICE_KEY", "")
+    placeholders = {"", "generate-a-random-secret-here",
+                    "internal-service-key-between-nestjs-and-ai-service"}
+    prod = os.getenv("APP_ENV", "").strip().lower() == "production"
+    if key in placeholders:
+        msg = ("NESTJS_SERVICE_KEY 未配置或仍是示例占位符,"
+               "请生成 ≥32 字符随机密钥(如 openssl rand -hex 32)")
+        if prod:
+            raise RuntimeError(msg)
+        log.warning("%s(开发环境放行,生产将拒绝启动)", msg)
+    elif len(key) < 32:
+        log.warning("NESTJS_SERVICE_KEY 长度不足 32 字符,建议更换为高强度随机值")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _validate_service_key()
     app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=15.0))
     init_db(os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./ai_service.db"))
     await create_tables()
+    # RAG 向量存储:postgres(默认)→ PG ai_rag 库(pgvector);PG 不可达不阻断启动,
+    # 检索工具届时返回可读错误(与"error as text"哲学一致),PG 恢复后无需重启
+    _rag_storage = os.getenv("RAG_STORAGE", "postgres").strip().lower()
+    set_storage(_rag_storage)
+    if _rag_storage == "postgres":
+        init_rag_db(os.getenv("RAG_DATABASE_URL",
+                              "postgresql+asyncpg://rag:rag@localhost:5433/ai_rag"))
+        try:
+            await create_rag_tables()
+            log.info("RAG 向量库(PG ai_rag)就绪")
+        except Exception as e:
+            log.warning("RAG 向量库(PG)初始化失败,检索暂不可用:%s", e)
+    else:
+        log.warning("RAG_STORAGE=mysql:使用旧 JSON 全表扫描路径(仅回滚用)")
     # 启动即从 channels 表加载模型来源(失败则保留环境变量兜底,运行期靠 TTL 自愈)
     await refresh_providers(force=True)
     # 装配观测体系:harness 裸钩子 ← prompteng/contexteng 实现,并预热模板缓存
@@ -144,7 +193,8 @@ def health() -> dict:
 
 
 # ============================================================
-# [入口] 聊天补全:所有聊天请求的唯一入口,读头 → 鉴权 → 选来源 → 分流
+# [入口] 聊天补全:所有聊天请求的唯一入口
+#        读头 → 鉴权 → 选来源 → 智能路由 → 预处理 → 分流
 # ============================================================
 
 
@@ -166,20 +216,26 @@ async def chat_completions(
                 "request_id": x_request_id}
 
     body = await request.json() # 解析请求体
+    if body.get("conversation_id") and not body.get("resume"):
+        # 普通链/Agent 链的新消息都会使旧审批失效,不能只覆盖 Agent 分支。
+        await approval_store.expire_pending(body["conversation_id"], user_id)
+    # 智能路由:每次请求只执行一条链路(normal 直答 / agent 工具链)。
+    # 在 preprocess 之前决策(读用户原始消息);决策结果随 SSE route 事件 /
+    # 响应 route 字段返回前端,并经 build_chat 的 _route 字段由 Java 网关落 invoke_logs
+    decision = await resolve_route(body, provider)
+    body.pop("route_mode", None) # 内部字段,不进入模型调用
+    provider = {**provider, "_route": decision.to_dict()}
     # 观测上下文绑定:工具调用/钩子回调经 contextvar 读取 user_id 与会话 ID
-    cx_collector.bind_request_context(user_id, body.get("conversation_id") or "")
+    cx_collector.bind_request_context(
+        user_id, body.get("conversation_id") or "", x_request_id or "")
     # RAG 已工具化(第一阶段 1.2):不再强制检索注入,
     # 由 Agent 通过 search_docs 工具自主决定是否检索用户文档
     body = preprocess(body, provider) # 预处理请求体
 
-    # 进入服务端 Agent(工具循环)只由前端开关决定:
-    # 请求带 tools 或显式 use_agent 就进 Agent;否则全程直答(大模型自己回答)。
-    # 不再受渠道 supportsTools 配置门控(原:渠道未开启 tool_calls 时,
-    # 即使前端开了开关也会回落直答,工具形同虚设)。
-    if body.get("tools") or body.get("use_agent"): # 是否显式要求 Agent
-        return await run_agent(request, provider, body, user_id) # 走服务端 Agent
+    if decision.chain == "agent": # 路由决策:Agent 工具链(含用户强制指定)
+        return await run_agent(request, provider, body, user_id, decision)
 
-    return await forward_upstream(request, provider, body, user_id) # 转发到上游模型
+    return await forward_upstream(request, provider, body, user_id, decision) # 普通直答链
 
 
 def _message_text(m) -> str:
@@ -197,7 +253,10 @@ def _message_text(m) -> str:
 # ============================================================
 
 
-async def run_agent(request: Request, provider: dict, body: dict, user_id: str):    # 服务端 Agent
+async def run_agent(
+    request: Request, provider: dict, body: dict, user_id: str,
+    decision: RouteDecision | None = None,
+):
     """服务端 Agent:ReAct 循环(决策 → 工具 → 最终回答),OpenAI 兼容输出。
     Agent 路径强制关闭来源自带的 enable_search:联网检索应由显式工具完成,
     否则模型会绕过工具直接用内置搜索回答,工具调用形同虚设。
@@ -206,8 +265,12 @@ async def run_agent(request: Request, provider: dict, body: dict, user_id: str):
     展示轨道唯一权威,两端写入都在服务端完成。前端只发本轮新消息;
     无 conversation_id 为 adhoc 模式(不落库,eval/冒烟用)。
 
+    智能路由:前端统一只发本轮新消息,历史上下文由服务端提供(checkpoint
+    或展示轨道回填),auto 模式切链不丢上下文。路由决策经 SSE route 事件
+    先行下发,并随助手消息 flags 落展示轨道(刷新后徽章仍在)。
+
     HITL(人机回环):
-    - conversation_id 作为 LangGraph thread_id,断点状态存 checkpoints.db;
+    - conversation_id 作为 LangGraph thread_id,断点状态存 PG ai_checkpoints;
     - body.resume.decision 存在时,不读 messages,从断点恢复执行
       (前端审批卡片点「批准/拒绝」后走的分支);
     - body.regenerate.keep 存在时,checkpoint 时间旅行分叉重跑。"""
@@ -223,7 +286,7 @@ async def run_agent(request: Request, provider: dict, body: dict, user_id: str):
                           "username": provider.get("username", "")}
 
     # 构建 Agent-----------------------
-    agent = build_agent(
+    agent = await build_agent(
         provider, # 模型来源
         model, # 模型名称
         body, # 请求体
@@ -235,23 +298,40 @@ async def run_agent(request: Request, provider: dict, body: dict, user_id: str):
 
     conv_id = body.get("conversation_id") # 会话 id;缺失 = adhoc 模式(不落库)
     thread_id = conv_id or f"adhoc-{os.urandom(8).hex()}" # 确定档案编号,这次对话用哪个档案夹？
-    config = {"configurable": {"thread_id": thread_id}} # 把编号装进 LangGraph 要求的格式
+    config = {"configurable": {"thread_id": thread_id}, # 把编号装进 LangGraph 要求的格式
+              # 迭代上限(superstep 数):每轮工具调用占 2 步(agent→tools),
+              # 防模型陷入工具循环把全量历史反复重发、烧穿 token 预算
+              "recursion_limit": int(os.getenv("AGENT_RECURSION_LIMIT", "20"))}
     resume_payload = body.get("resume") or {}
-    decision = resume_payload.get("decision") # 判断这次请求是不是"审批恢复"
-    if decision:
+    resume_decision = resume_payload.get("decision") # 判断这次请求是不是"审批恢复"
+    if resume_decision and not body.get("stream"):
+        return openai_error("审批恢复只支持流式请求(stream=true)", 400)
+    claimed_ids: list[str] = []
+    if resume_decision:
+        async with sessionmaker()() as s:
+            if not await get_owned_conv(s, conv_id, user_id):
+                return openai_error("会话不存在", 404)
         # 恢复:把审批决策发给每个挂起的 interrupt(多个并行写工具时逐个送达)
         state = await agent.aget_state(config) # 获取状态
-        ids = [
-            intr.id
+        pending_interrupts = [
+            intr
             for task in (state.tasks or [])
             for intr in (task.interrupts or [])
         ]
-        if not ids:
+        if not pending_interrupts:
             return openai_error("没有待审批的操作(断点不存在或已完成)", 400)
+        try:
+            # checkpoint 定位图断点,审批表以 interrupt.id 原子认领,阻断并发/重复恢复执行。
+            claimed_ids = await approval_store.claim_for_resume(
+                pending_interrupts, resume_payload, conv_id, user_id,
+                provider.get("request_id", ""))
+        except approval_store.ApprovalConflict as e:
+            return openai_error(str(e), 409)
+        ids = [intr.id for intr in pending_interrupts]
         # 审批恢复:不读 messages,拿钥匙开柜,从断点继续执行
         # 当 resume 是 dict 时,把整个 dict 作为 resume 值(支持交互式审批传 jobLevelId/reason);
         # 只有字符串 decision 时保持旧行为(单值 resume)
-        resume_value = resume_payload if isinstance(resume_payload, dict) else decision
+        resume_value = resume_payload if isinstance(resume_payload, dict) else resume_decision
         graph_input = Command(resume={i: resume_value for i in ids})
     else:
         incoming = [to_lc_message(m) for m in body.get("messages", [])] # 转换为 LC 格式
@@ -281,20 +361,33 @@ async def run_agent(request: Request, provider: dict, body: dict, user_id: str):
                 else:
                     state = await agent.aget_state(config) # 获取状态
                     state_msgs = (state.values or {}).get("messages") or None
+                    # 双轨一致性守卫(智能路由):普通链轮次与普通链 regenerate
+                    # 不写 checkpoint,混合链路会话两轨会出现条数差。展示轨道是
+                    # 唯一权威:条数不一致即重建推理轨道(删 thread,走下方
+                    # 一次性回填),auto 模式切链/重新生成后记忆不串
+                    if state_msgs:
+                        ckpt_humans = sum(
+                            1 for m in state_msgs
+                            if getattr(m, "type", "") == "human")
+                        display_users = await count_messages(s, conv_id, role="user")
+                        if display_users != ckpt_humans:
+                            await _reset_checkpoint(conv_id)
+                            state_msgs = None
                     # 老客户端守卫:checkpoint 已有历史时只认最后一条 human,
                     # 防止旧前端全量重发造成重复累加
                     if state_msgs and len(incoming) > 1:
                         incoming = incoming[-1:]
                         new_msgs = incoming
+                    if not state_msgs:
+                        # 老会话/切链一次性回填:先取展示轨道投影再拼本轮新消息,
+                        # 之后 checkpoint 接管。(先取后落库:当前消息尚未入库,
+                        # 不会在回填里重复出现)
+                        incoming = await load_display_history(s, conv_id) + incoming
                     # 本轮新消息进图前落展示轨道(图失败/终止用户消息不丢)
                     if new_msgs and new_msgs[-1].type == "human":
                         await persist_user_message(
                             conv_id, _message_text(new_msgs[-1]),
                             body.get("attachments"))
-                    if not state_msgs:
-                        # 老会话一次性回填:展示轨道投影为推理上下文,
-                        # 之后 checkpoint 接管
-                        incoming = await load_display_history(s, conv_id) + incoming
                     graph_input = {"messages": incoming}
 
         # 入口守门子图已随旧权限体系移除(2026-08 权限重构);
@@ -302,10 +395,23 @@ async def run_agent(request: Request, provider: dict, body: dict, user_id: str):
         # 落库由 collector 统一接管,无中间态特例
 
     try:
+        # 路由决策元数据:随 SSE route 事件 / 响应 route 字段下发,
+        # 并随助手消息 flags 落展示轨道(刷新后徽章仍在;空文案轮次不带,
+        # 避免纯审批卡片轮次落出空气泡)
+        route_meta = decision.to_dict() if decision else None
+
+        def _route_flags(has_text: bool) -> dict:
+            if route_meta and has_text:
+                return {"route": route_meta}
+            return {}
+
         if body.get("stream"):  # 如果请求流式输出
             collector = {"text": ""} # 已发 token 累积,流结束落助手消息用
 
             async def event_stream(): # 异步事件流函数
+                if route_meta:
+                    # 路由决策先行通知前端(实际链路徽章)
+                    yield sse_event_bytes("route", route_meta)
                 aborted = False
                 try:
                     async for chunk in run_agent_stream(
@@ -315,32 +421,65 @@ async def run_agent(request: Request, provider: dict, body: dict, user_id: str):
                             aborted = True
                             break # 退出循环
                         yield chunk # 发送当前 chunk
-                except Exception:
+                except Exception as e:
+                    await approval_store.finish(claimed_ids, "FAILED", str(e))
                     if conv_id:
                         await persist_assistant_message(
-                            conv_id, collector["text"], {"error": True})
+                            conv_id, collector["text"],
+                            {"error": True, **_route_flags(bool(collector["text"]))})
                     raise
                 if conv_id:
+                    if claimed_ids:
+                        final_status = ("CANCELLED" if aborted else
+                                        "FAILED" if collector.get("error") else
+                                        "SUCCEEDED" if resume_decision == "approve" else "REJECTED")
+                        await approval_store.finish(claimed_ids, final_status, collector["text"])
+                    try:
+                        # 普通中断登记 PENDING;恢复后再次 interrupt 则登记下一批审批。
+                        await approval_store.sync_state(
+                            agent, config, conv_id, user_id, provider.get("request_id", ""))
+                    except Exception:
+                        log.exception("同步 HITL 审批状态失败 conv=%s", conv_id)
                     if aborted:
                         await persist_assistant_message(
-                            conv_id, collector["text"], {"aborted": True})
+                            conv_id, collector["text"],
+                            {"aborted": True, **_route_flags(bool(collector["text"]))})
                     else:
-                        await persist_assistant_message(conv_id, collector["text"])
+                        await persist_assistant_message(
+                            conv_id, collector["text"], _route_flags(bool(collector["text"])))
 
             return StreamingResponse(
                 event_stream(),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
             )
-        if decision:
+        if resume_decision:
             return openai_error("审批恢复只支持流式请求(stream=true)", 400)
         payload = await run_agent_non_stream(agent, graph_input["messages"], model, config)
+        if route_meta:
+            payload["route"] = route_meta
         if conv_id:
             text = payload["choices"][0]["message"].get("content", "")
-            await persist_assistant_message(conv_id, text)
+            try:
+                await approval_store.sync_state(
+                    agent, config, conv_id, user_id, provider.get("request_id", ""))
+            except Exception:
+                log.exception("同步非流式 HITL 审批状态失败 conv=%s", conv_id)
+            await persist_assistant_message(conv_id, text, _route_flags(bool(text)))
         return JSONResponse(content=payload)
     except Exception as e:
+        await approval_store.finish(claimed_ids, "FAILED", str(e))
         return openai_error(f"Agent 执行失败 [{provider['name']}/{model}]: {e}", 502)
+
+
+async def _reset_checkpoint(conv_id: str) -> None:
+    """删除会话的推理轨道(双轨分叉时以展示轨道为唯一权威重建)。
+    fail-soft:删除失败只影响下一次回填时机,不影响本轮执行。"""
+    try:
+        checkpointer = await get_checkpointer()
+        await checkpointer.adelete_thread(conv_id)
+    except Exception:
+        log.exception("清理 checkpoint 失败 conv=%s(下次一致性守卫重试)", conv_id)
 
 
 async def _fork_for_regenerate(agent, config: dict, keep: int) -> dict:
@@ -371,38 +510,76 @@ async def _fork_for_regenerate(agent, config: dict, keep: int) -> dict:
     if not target:
         raise ValueError("无法定位重新生成的断点(会话历史过久或已被修改)")
     await truncate_display(conv_id, keep)
-    return {"configurable": {"thread_id": conv_id, "checkpoint_id": target}}
+    # 分叉后的新 config 要带上迭代上限,否则 regenerate 路径失去防循环保护
+    return {"configurable": {"thread_id": conv_id, "checkpoint_id": target},
+            "recursion_limit": config.get("recursion_limit", 20)}
 
 
 # ============================================================
-# [分支二] 直答转发:无 tools 请求的纯模型调用路径
+# [分支二] 普通直答链:路由选定的纯模型调用路径
 # ============================================================
 
 
-async def forward_upstream(request: Request, provider: dict, body: dict, user_id: str):
-    """无 tools 请求:用 LangChain ChatOpenAI 调用,输出统一 SSE 事件流。
-    直答路径无 checkpoint,推理上下文靠前端全量重发(维持现状);
-    展示轨道落库与 Agent 路径同规则:用户消息进调用前落、助手消息流后落"""
+async def forward_upstream(
+    request: Request, provider: dict, body: dict, user_id: str,
+    decision: RouteDecision | None = None,
+):
+    """普通直答链(build_chat 纯模型调用),输出统一 SSE 事件流。
+
+    推理上下文(智能路由统一契约):前端只发本轮新消息,历史上下文由
+    服务端展示轨道提供 —— 与 Agent 链共用同一份会话记忆,auto 模式
+    切链不丢上下文;兼容旧客户端全量重发契约(消息数 > 1 时按原样使用)。
+    展示轨道落库与 Agent 路径同规则:用户消息进调用前落、助手消息流后落。
+    regenerate 无 checkpoint 可分叉:截断展示轨道 + 重建 checkpoint
+    (防两轨分叉),推理上下文由服务端历史重载。"""
     model = body.get("model", "")
-    messages = [to_lc_message(m) for m in body.get("messages", [])]
-    chat = build_chat(provider, model, body)
-
     conv_id = body.get("conversation_id")
+    regen = body.get("regenerate") or None
+    route_meta = decision.to_dict() if decision else None
+
     if conv_id:
         async with sessionmaker()() as s:
             if not await get_owned_conv(s, conv_id, user_id):
                 return openai_error("会话不存在", 404)
-        regen = body.get("regenerate") or None
-        if regen:
-            # 直答模式 regenerate:无 checkpoint 可分叉,只需截断展示轨道,
-            # 推理上下文由前端重发的截断后历史提供
-            await truncate_display(conv_id, int(regen.get("keep", 0)))
-        elif messages and messages[-1].type == "human":
+
+    if regen and conv_id:
+        # 重新生成(普通链):截断展示轨道后从服务端历史重跑;
+        # 若两轨曾混跑,旧 checkpoint 会与新展示轨道分叉,直接重建,
+        # 下一轮 Agent 轮由一致性守卫从展示轨道回填
+        await truncate_display(conv_id, int(regen.get("keep", 0)))
+        await _reset_checkpoint(conv_id)
+        async with sessionmaker()() as s:
+            messages = await load_display_history(s, conv_id)
+        if not messages:
+            return openai_error("没有可重新生成的历史消息", 400)
+    else:
+        messages = [to_lc_message(m) for m in body.get("messages", [])]
+        if (conv_id and messages and len(messages) == 1
+                and messages[-1].type == "human"):
+            # 单消息契约:先取服务端历史投影再拼当前消息
+            # (先取后落库,当前消息不会在历史里重复出现)
+            async with sessionmaker()() as s:
+                history = await load_display_history(s, conv_id)
+            if history:
+                messages = history + messages
+        if conv_id and messages and messages[-1].type == "human":
             await persist_user_message(
                 conv_id, _message_text(messages[-1]), body.get("attachments"))
+    # 普通链与 Agent 链共用历史预算:长会话/大附件不再全量重放
+    # (附件文本烘焙在历史消息里,曾是普通链最大的 token 黑洞)
+    messages = trim_history(messages)
+    chat = build_chat(provider, model, body)
+
+    def _route_flags(has_text: bool) -> dict:
+        if route_meta and has_text:
+            return {"route": route_meta}
+        return {}
 
     if body.get("stream"):
         async def event_stream():
+            if route_meta:
+                # 路由决策先行通知前端(实际链路徽章)
+                yield sse_event_bytes("route", route_meta)
             collected = ""
             aborted = False
             try:
@@ -427,15 +604,18 @@ async def forward_upstream(request: Request, provider: dict, body: dict, user_id
             except Exception as e:
                 if conv_id:
                     await persist_assistant_message(
-                        conv_id, collected or f"请求失败:{e}", {"error": True})
+                        conv_id, collected or f"请求失败:{e}",
+                        {"error": True, **_route_flags(bool(collected))})
                 yield sse_event_bytes("error", {"message": str(e)})
             else:
                 if conv_id:
                     if aborted:
                         await persist_assistant_message(
-                            conv_id, collected, {"aborted": True})
+                            conv_id, collected,
+                            {"aborted": True, **_route_flags(bool(collected))})
                     else:
-                        await persist_assistant_message(conv_id, collected)
+                        await persist_assistant_message(
+                            conv_id, collected, _route_flags(bool(collected)))
             yield sse_event_bytes("done", {})
             yield b"data: [DONE]\n\n"
         return StreamingResponse(
@@ -453,11 +633,43 @@ async def forward_upstream(request: Request, provider: dict, body: dict, user_id
         # 把思考内容透传到响应(原 NestJS 时代由 LangChain 解析 additional_kwargs)
         if hasattr(resp, "additional_kwargs") and resp.additional_kwargs.get("reasoning_content"):
             payload["choices"][0]["message"]["reasoning_content"] = resp.additional_kwargs["reasoning_content"]
-        if conv_id:
-            await persist_assistant_message(conv_id, answer)
+        if route_meta:
+            payload["route"] = route_meta
+        if conv_id and answer:
+            await persist_assistant_message(conv_id, answer, _route_flags(True))
         return JSONResponse(content=mark_content_format(payload))
     except Exception as e:
         return openai_error(f"模型调用失败 [{provider['name']}/{model}]: {e}", 502)
+
+
+# ============================================================
+# [旁路] 路由调试:只做决策不执行链路(管理端路由调试页用)
+# ============================================================
+
+
+@app.post("/v1/route/resolve")
+async def route_resolve(
+    body: dict,
+    user_id: str = Depends(require_service_key),
+):
+    """路由调试端点:对一段文本做 L0/L1 路由决策并返回快照,不执行任何链路。
+    L1 会真实调用一次分类模型(照常经 Java 网关计量);强制/全局开关逻辑
+    与真实请求完全一致,便于管理端验证路由规则与回滚开关。"""
+    text = str(body.get("message") or "").strip()
+    if not text:
+        return openai_error("message 不能为空", 400)
+    provider = await get_provider(body.get("provider") or "company")
+    if not provider:
+        return openai_error(f"未知的模型来源: {body.get('provider')}", 400)
+    decision = await resolve_route(
+        {
+            "messages": [{"role": "user", "content": text}],
+            "model": body.get("model", ""),
+            "route_mode": str(body.get("route_mode") or "auto"),
+        },
+        provider,
+    )
+    return JSONResponse(content=decision.to_dict())
 
 
 # ============================================================
@@ -515,7 +727,7 @@ async def remove_conv(
     ok = await delete_conv(session, user_id, conv_id)
     if not ok:
         raise HTTPException(404, "会话不存在")
-    # 联动清理推理轨道:checkpoints.db 里同名 thread 的断点(原为孤儿数据)
+    # 联动清理推理轨道:PG ai_checkpoints 里同名 thread 的断点(原为孤儿数据)
     try:
         checkpointer = await get_checkpointer()
         await checkpointer.adelete_thread(conv_id)
@@ -599,19 +811,39 @@ def _parse_text(content: bytes, mime: str, filename: str) -> str:
     return text
 
 
+# 文档上传上限:原文件字节 / 提取后文本字符 / 每用户文档数(env 可调)。
+# 不设上限时单个大文件会撑爆进程内存,并全量切块烧 embedding 配额(成本漏洞)
+UPLOAD_MAX_BYTES = int(os.getenv("UPLOAD_MAX_BYTES", str(10 * 1024 * 1024)))
+UPLOAD_MAX_TEXT_CHARS = int(os.getenv("UPLOAD_MAX_TEXT_CHARS", "2000000"))
+UPLOAD_MAX_DOCS_PER_USER = int(os.getenv("UPLOAD_MAX_DOCS_PER_USER", "200"))
+
+
 @app.post("/v1/documents")
 async def upload_document(
     file: UploadFile = File(...),
     user_id: str = Depends(require_service_key),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_rag_session),
     request: Request = None,
 ):
     """上传文档:保存原文件 + 分块 + Embedding 入库"""
     import io
     content = await file.read()
+    if len(content) > UPLOAD_MAX_BYTES:
+        raise HTTPException(
+            413, f"文件过大(上限 {UPLOAD_MAX_BYTES // 1024 // 1024}MB),请拆分后上传")
     text = _parse_text(content, file.content_type or "", file.filename or "unknown")
     if not text.strip():
         raise HTTPException(400, "无法从文档中提取文本")
+    if len(text) > UPLOAD_MAX_TEXT_CHARS:
+        raise HTTPException(413, "文档文本过长,请拆分后上传")
+    # 每用户文档数配额:防无限上传撑爆向量库与 embedding 账单
+    from sqlalchemy import func, select
+    doc_count = (await session.execute(
+        select(func.count()).select_from(document_class())
+        .where(document_class().user_id == user_id))).scalar_one()
+    if doc_count >= UPLOAD_MAX_DOCS_PER_USER:
+        raise HTTPException(
+            400, f"文档数量已达上限({UPLOAD_MAX_DOCS_PER_USER}),请先清理后再上传")
     embed_model = os.getenv("EMBED_MODEL", "text-embedding-v3")
     provider = PROVIDERS.get(os.getenv("EMBED_PROVIDER", "bailian"))
     if not provider:
@@ -637,7 +869,7 @@ async def upload_document(
 async def rag_search(
     body: dict,
     user_id: str = Depends(require_service_key),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_rag_session),
     request: Request = None,
 ):
     """检索相关 chunks;后端在生成回答时调用,前端也可直接调"""
@@ -659,16 +891,17 @@ async def rebuild_documents(
     流程:读取 uploads 原文件 → 按当前 strategy 重切 → 重 embedding →
     事务内替换 chunks(先删后插)。文档多时应改为后台任务 + 进度查询。"""
     from sqlalchemy import delete, select
-    from app.rag.engine import Chunk, chunk_text
+    from app.rag.engine import chunk_text
     provider = PROVIDERS.get(os.getenv("EMBED_PROVIDER", "bailian"))
     if not provider:
         raise HTTPException(500, "未配置嵌入模型来源")
     embed_model = os.getenv("EMBED_MODEL", "text-embedding-v3")
     upload_dir = os.getenv("UPLOAD_DIR", "./uploads")
+    DocCls, ChunkCls = document_class(), chunk_class()
     rebuilt, skipped, failed = [], [], []
-    async with sessionmaker()() as s:
+    async with rag_session_factory()() as s:
         docs = (await s.execute(
-            select(Document).where(Document.user_id == user_id))).scalars().all()
+            select(DocCls).where(DocCls.user_id == user_id))).scalars().all()
     for doc in docs:
         fp = os.path.join(upload_dir, doc.id)
         if not os.path.exists(fp):
@@ -680,14 +913,14 @@ async def rebuild_documents(
             text = _parse_text(content, doc.mime_type, doc.name)
             pieces = chunk_text(text)  # 按当前策略参数重切
             embeddings = await embed_texts(provider, embed_model, pieces) if pieces else []
-            async with sessionmaker()() as s:
-                await s.execute(delete(Chunk).where(Chunk.document_id == doc.id))
+            async with rag_session_factory()() as s:
+                await s.execute(delete(ChunkCls).where(ChunkCls.document_id == doc.id))
                 import json as _json, uuid as _uuid
                 for pos, (piece, emb) in enumerate(zip(pieces, embeddings)):
-                    s.add(Chunk(
+                    s.add(ChunkCls(
                         id=_uuid.uuid4().hex, document_id=doc.id,
                         user_id=user_id, position=pos, text=piece,
-                        embedding=_json.dumps(emb, ensure_ascii=False)))
+                        embedding=emb_value(emb)))
                 await s.commit()
             rebuilt.append({"id": doc.id, "name": doc.name, "chunks": len(pieces)})
         except Exception as e:

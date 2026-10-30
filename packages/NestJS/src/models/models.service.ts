@@ -64,14 +64,18 @@ export class ModelsService {
     const gatewayBaseUrl = (this.config.get<string>('MODEL_BASE_URL') ?? '')
       .replace(/\/+$/, '');
     const serviceKey = this.config.get<string>('MODEL_API_KEY') ?? '';
-    const data = rows.map((c) => ({
-      key: c.channelKey,
-      name: c.name,
-      baseUrl: gatewayBaseUrl,
-      apiKey: serviceKey,
-      model: (c.models ?? []).find((m) => !!m) ?? '',
-      enableSearch: !!c.enableSearch,
-    }));
+    const data = rows
+      // 跳过非模型渠道(如 amap:仅在 channels 表托管密钥,
+      // 经 /v1/channels/{key}/api-key 下发),不注册为模型来源
+      .filter((c) => (c.models ?? []).some((m) => !!m))
+      .map((c) => ({
+        key: c.channelKey,
+        name: c.name,
+        baseUrl: gatewayBaseUrl,
+        apiKey: serviceKey,
+        model: (c.models ?? []).find((m) => !!m) ?? '',
+        enableSearch: !!c.enableSearch,
+      }));
     this.providerCache = { at: Date.now(), data };
     return data;
   }

@@ -16,7 +16,7 @@ _DEFAULT_DOC = """当用户的问题可能涉及其上传过的文档资料时�
 
 
 def build_rag_tool(user_id: str, embed_provider: dict, embed_model: str):
-    from app.core.db import sessionmaker # 引入异步会话工厂
+    from app.core.db import rag_session_factory # RAG 存储会话工厂(PG 向量库/MySQL 旧路)
     from app.rag.engine import embed_texts, search_chunks # 引入异步函数
 
     @tool
@@ -29,7 +29,7 @@ def build_rag_tool(user_id: str, embed_provider: dict, embed_model: str):
         t0 = time.perf_counter()
         try:
             embs = await embed_texts(embed_provider, embed_model, [query]) # 向量化查询
-            async with sessionmaker()() as s: # 异步会话
+            async with rag_session_factory()() as s: # RAG 存储会话(postgres→PG 向量库)
                 hits = await search_chunks(s, user_id, embs[0], query=query, top_k=cfg["top_k"]) # 混合检索(余弦+BM25, RRF 融合)
         except Exception as e:
             # 返回可读错误让模型自行向用户解释,而不是让工具调用崩溃

@@ -42,9 +42,9 @@ public class DocumentChunkEntity {
     @Column(nullable = false, columnDefinition = "TEXT")
     private String content;
 
-    /** pgvector 向量列；维度需与 embedding 模型一致，默认 1536 */
+    /** pgvector 向量列；维度需与 embedding 模型一致(text-embedding-v3/qwen3 系默认 1024) */
     @Convert(converter = VectorConverter.class)
-    @Column(nullable = false, columnDefinition = "vector(1536)")
+    @Column(nullable = false, columnDefinition = "vector(1024)")
     private float[] embedding;
 
     @Column(nullable = false, updatable = false)

@@ -74,6 +74,10 @@ export class User {
   @Column({ type: 'datetime', nullable: true })
   lastLoginAt?: Date;
 
+  /** 最近一次改密时间:null = 从未改密(存量用户);早于 token iat 的旧 token 视为失效 */
+  @Column({ type: 'datetime', nullable: true })
+  passwordChangedAt?: Date;
+
   @CreateDateColumn()
   createdAt: Date;
 

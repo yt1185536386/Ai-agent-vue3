@@ -8,6 +8,7 @@ import { JobLevelPermission } from './job-level-permission.entity';
 import { UserPermissionGrant } from './user-permission.entity';
 import { AuditLog } from '../audit/audit-log.entity';
 import { UsersService } from './users.service';
+import { GatewayEvictService } from './gateway-evict.service';
 import { UsersController } from './users.controller';
 import { InternalAuthController } from './internal-auth.controller';
 import { JobLevelsController } from './job-levels.controller';
@@ -27,7 +28,7 @@ import { PermConfigController } from './perm-config.controller';
       AuditLog,
     ]),
   ],
-  providers: [UsersService],
+  providers: [UsersService, GatewayEvictService],
   controllers: [
     UsersController,
     InternalAuthController,

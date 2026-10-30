@@ -1,8 +1,12 @@
 """
-RAG 检索:文档分块 + Embedding + 简单向量相似度。
+RAG 检索:文档分块 + Embedding + 混合检索(向量余弦 + BM25,RRF 融合)。
 
-学习阶段用 SQLite 存储 chunks(内容 + embedding 序列化);
-后续可替换为 pgvector/Milvus/Chroma,接口保持不变。
+存储双轨(RAG_STORAGE 分发,app.core.db.rag_storage 启动时锁定):
+- postgres(默认):documents/chunks 在 PG ai_rag 库,embedding 为 pgvector
+  原生向量列(见 pg_models.py);余弦召回下推 SQL(<=> + HNSW 索引),
+  BM25/RRF 在候选集上复算——document+chunk 同库单事务保证入库原子性。
+- mysql(旧路径,仅迁移对比/回滚用):chunks 表 JSON 序列化向量,
+  Python 全表加载逐条算余弦(标 deprecated,勿新增依赖)。
 
 Embedding: 复用对话来源的 baseURL 与 key,使用 OpenAI 兼容接口的 /embeddings 端点。
 """
@@ -34,6 +38,7 @@ class Document(Base):
 
 class Chunk(Base):
     """文档块 + 序列化后的 embedding 字符串(列表 JSON)"""
+
     __tablename__ = "chunks"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -42,6 +47,34 @@ class Chunk(Base):
     position: Mapped[int] = mapped_column()
     text: Mapped[str] = mapped_column(Text)
     embedding: Mapped[str] = mapped_column(Text)  # JSON 序列化的浮点数列表
+
+
+# ---------- 存储分发(postgres=PG 向量库 / mysql=业务库旧路径) ----------
+def _is_pg() -> bool:
+    from app.core.db import rag_storage
+    return rag_storage() == "postgres"
+
+
+def document_class():
+    """当前存储的 Document 模型(rebuild 等直接查表的调用方统一走此入口)"""
+    if _is_pg():
+        from app.rag.pg_models import PgDocument
+        return PgDocument
+    return Document
+
+
+def chunk_class():
+    """当前存储的 Chunk 模型(同上)"""
+    if _is_pg():
+        from app.rag.pg_models import PgChunk
+        return PgChunk
+    return Chunk
+
+
+def emb_value(emb: list[float]):
+    """embedding 入库形态:PG=原生向量(SQLAlchemy 直接绑 list→vector),
+    MySQL=JSON 字符串(旧格式)"""
+    return emb if _is_pg() else json.dumps(emb, ensure_ascii=False)
 
 
 # ---------- 分块 ----------
@@ -170,6 +203,48 @@ def _rrf_mix(cosine_order: list[tuple[int, float]],
     return merged
 
 
+async def _pg_candidates(
+    session: AsyncSession, user_id: str, query_embedding: list[float], top_k: int
+) -> list[dict]:
+    """pgvector 余弦召回:embedding <=> :q(余弦距离,HNSW 索引)取 top-cand 候选,
+    score = 1 - 余弦距离(与旧余弦相似度同口径)。候选数 cand=max(4*top_k,50):
+    BM25/RRF 随后在候选集上复算,召回域从"用户全部 chunks"收窄为向量 top-cand——
+    候选截断只影响极长尾的关键词命中,属可接受近似(注释于此,评测回归覆盖)。"""
+    from sqlalchemy import select
+
+    from app.rag.pg_models import PgChunk
+
+    cand = max(4 * top_k, 50)
+    dist = PgChunk.embedding.cosine_distance(query_embedding)
+    stmt = (
+        select(
+            PgChunk.id, PgChunk.document_id, PgChunk.position, PgChunk.text,
+            (1 - dist).label("score"),
+        )
+        .where(PgChunk.user_id == user_id)
+        .order_by(dist)
+        .limit(cand)
+    )
+    return [
+        {"chunk_id": r.id, "doc_id": r.document_id, "position": r.position,
+         "text": r.text, "cosine": float(r.score)}
+        for r in (await session.execute(stmt))
+    ]
+
+
+async def _mysql_candidates(
+    session: AsyncSession, user_id: str, query_embedding: list[float]
+) -> list[dict]:
+    """[deprecated 旧路径] MySQL JSON 向量全表加载 + Python 逐条余弦。
+    仅 RAG_STORAGE=mysql(迁移对比/回滚)时使用,勿新增依赖。"""
+    result = await session.execute(select(Chunk).where(Chunk.user_id == user_id))
+    return [
+        {"chunk_id": c.id, "doc_id": c.document_id, "position": c.position,
+         "text": c.text, "cosine": cosine(query_embedding, json.loads(c.embedding))}
+        for c in result.scalars().all()
+    ]
+
+
 async def search_chunks(
     session: AsyncSession,
     user_id: str,
@@ -180,7 +255,7 @@ async def search_chunks(
 ) -> list[dict]:
     """混合检索:余弦(语义) + BM25(关键词) 双路召回,RRF 融合排序后取 top_k。
 
-    - 语义:query_embedding 余弦相似度(原实现,保留);
+    - 语义:postgres 路由 pgvector SQL 余弦召回;mysql 路由 Python 全表余弦;
     - 关键词:由 query 原文走轻量 BM25Okapi(无依赖),补足纯向量易漏的
       精确标识符(合同号/人名等)召回;
     - 融合:RRF 取两路排名倒数之和,兼顾"语义相近"与"关键词命中";
@@ -191,20 +266,16 @@ async def search_chunks(
     if top_k is None:
         from app.contexteng import strategy as cx_strategy
         top_k = cx_strategy.current()["top_k"]
-    result = await session.execute(
-        select(Chunk).where(Chunk.user_id == user_id)
-    )
-    rows = result.scalars().all()
-    if not rows:
+
+    items = await (_pg_candidates(session, user_id, query_embedding, top_k)
+                   if _is_pg()
+                   else _mysql_candidates(session, user_id, query_embedding))
+    if not items:
         return []
 
     qtokens = _tokenize(query)
-    docs_tokens: list[list[str]] = []
-    cosine_order: list[tuple[int, float]] = []
-    for pos, c in enumerate(rows):
-        emb = json.loads(c.embedding)
-        cosine_order.append((pos, cosine(query_embedding, emb)))
-        docs_tokens.append(_tokenize(c.text))
+    docs_tokens = [_tokenize(it["text"]) for it in items]
+    cosine_order = [(i, it["cosine"]) for i, it in enumerate(items)]
 
     bm25_scores = _bm25_scores(qtokens, docs_tokens)
     if bm25_scores:
@@ -215,18 +286,18 @@ async def search_chunks(
             top_k,
         )
     else:
-        # 无关键词交集 → 纯余弦(df:有序字典,按 score 降序插入)
-        merged = {pos: {"cosine": score, "bm25": 0.0, "rrf": 0.0}
-                  for pos, score in
+        # 无关键词交集 → 纯余弦(与旧行为一致,保底兼容)
+        merged = {pos: {"cosine": items[pos]["cosine"], "bm25": 0.0, "rrf": 0.0}
+                  for pos, _ in
                   sorted(cosine_order, key=lambda t: t[1], reverse=True)[:top_k]}
 
     return [
         {
-            "chunk_id": rows[pos].id,
-            "doc_id": rows[pos].document_id,
-            "position": rows[pos].position,
-            "text": rows[pos].text,
-            "doc": rows[pos].document_id,  # 兼容旧调用方(main.py /v1/rag/search)
+            "chunk_id": items[pos]["chunk_id"],
+            "doc_id": items[pos]["doc_id"],
+            "position": items[pos]["position"],
+            "text": items[pos]["text"],
+            "doc": items[pos]["doc_id"],  # 兼容旧调用方(main.py /v1/rag/search)
             "score": round(merged[pos]["cosine"], 4),
             "bm25": round(merged[pos]["bm25"], 4),  # 关键词分值(新增)
             "rrf": round(merged[pos]["rrf"], 6),    # 融合分(新增)
@@ -245,26 +316,29 @@ async def ingest_document(
     provider: dict,
     embed_model: str,
 ) -> str:
-    """切块 → 向量化 → 入库;返回 document_id"""
+    """切块 → 向量化 → 入库;返回 document_id。
+    Document+Chunk 必须同一会话单事务提交(原子性)——两表已整体迁到
+    PG ai_rag 库,拆库会破坏该边界,禁止分开存储。"""
+    DocCls, ChunkCls = document_class(), chunk_class()
     pieces = chunk_text(text)
     if not pieces:
         # 文本为空时仍建一个 doc 记录,但不建 chunks
         doc_id = uuid.uuid4().hex
-        session.add(Document(id=doc_id, user_id=user_id, name=name, mime_type=mime_type, size=size))
+        session.add(DocCls(id=doc_id, user_id=user_id, name=name, mime_type=mime_type, size=size))
         await session.commit()
         return doc_id
 
     embeddings = await embed_texts(provider, embed_model, pieces)
     doc_id = uuid.uuid4().hex # 文档 ID
-    session.add(Document(id=doc_id, user_id=user_id, name=name, mime_type=mime_type, size=size)) # 文档元数据
+    session.add(DocCls(id=doc_id, user_id=user_id, name=name, mime_type=mime_type, size=size)) # 文档元数据
     for pos, (piece, emb) in enumerate(zip(pieces, embeddings)): # 文档块
-        session.add(Chunk(
+        session.add(ChunkCls(
             id=uuid.uuid4().hex,
             document_id=doc_id,
             user_id=user_id,
             position=pos,
             text=piece,
-            embedding=json.dumps(emb, ensure_ascii=False),
+            embedding=emb_value(emb),  # PG=原生向量 / MySQL=JSON 字符串
         )) # 文档块 入库
-    await session.commit() # 提交事务
+    await session.commit() # 提交事务(单事务,原子生效)
     return doc_id

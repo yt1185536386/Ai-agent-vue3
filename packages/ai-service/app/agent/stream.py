@@ -183,8 +183,10 @@ async def run_agent_stream(agent, graph_input, model: str,
         # 注意:此时不能保证有 graph state 可查,降到只发 error。
         logger.warning("run_agent_stream failed: %s %s", type(e).__name__, e)
         msg = _extract_readable_error(e)
-        if collector is not None and not collector["text"]:
-            collector["text"] = msg
+        if collector is not None:
+            collector["error"] = msg
+            if not collector["text"]:
+                collector["text"] = msg
         yield sse_event("error", {"message": msg})
     else:
         # 只有图正常走完才查终态(拒绝文案 / HITL 待审批);

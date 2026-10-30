@@ -10,9 +10,15 @@ def inject_time(messages: list) -> list:
 
 
 def apply_provider_search(body: dict, provider: dict) -> dict:
-    """按来源是否开启联网搜索补 enable_search"""
-    if provider.get("enable_search"):
-        body = {**body, "enable_search": True}
+    """联网搜索改为「显式开启」(与思考模式同契约):
+
+    渠道 enableSearch 只表示该渠道支持搜索能力;只有请求体显式
+    enable_search=true 才开启。支持搜索但未显式传参时显式补 False ——
+    否则 Java 网关会对缺省请求注入渠道级 enable_search=true,让每个
+    普通链请求都隐性触发上游联网搜索(prompt token + 搜索计费双放大)。
+    不支持搜索的来源保持缺省(与改造前完全一致,上游看不到该字段)。"""
+    if "enable_search" not in body and provider.get("enable_search"):
+        body = {**body, "enable_search": False}
     return body
 
 

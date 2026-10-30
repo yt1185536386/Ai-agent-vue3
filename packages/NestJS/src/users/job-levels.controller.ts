@@ -20,8 +20,12 @@ import { CreateJobLevelDto, UpdateJobLevelDto } from './users.dto';
 
 type AuthedRequest = Request & { currentUser: User };
 
+/** X-HITL 仅服务密钥调用(JwtAuthGuard 标记 serviceCall)采信,防浏览器伪造审批标记 */
 function outcomeOf(req: Request): AuditOutcome {
-  return req.headers['x-hitl'] === 'approved' ? 'approved' : 'auto';
+  const serviceCall = (req as Request & { serviceCall?: boolean }).serviceCall;
+  return serviceCall && req.headers['x-hitl'] === 'approved'
+    ? 'approved'
+    : 'auto';
 }
 
 /**

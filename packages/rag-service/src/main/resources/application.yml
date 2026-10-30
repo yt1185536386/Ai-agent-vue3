@@ -50,10 +50,11 @@ rag:
     size: ${CHUNK_SIZE:500}
     overlap-ratio: ${CHUNK_OVERLAP_RATIO:0.1}
   vector:
-    # 默认使用内存向量存储，零依赖启动；生产切到 pgvector（见 application-pgvector.yml）
-    mode: ${VECTOR_MODE:memory}
-    # 向量维度，需与 embedding 模型输出维度一致
-    dimension: ${VECTOR_DIMENSION:1536}
+    # 默认 pgvector(向量类内容统一 Postgres+pgvector,复用 rag-postgres 容器 :5433);
+    # memory 仅作应急回退(VECTOR_MODE=memory,重启即失)
+    mode: ${VECTOR_MODE:pgvector}
+    # 向量维度，需与 embedding 模型输出维度一致(text-embedding-v3/qwen3 系默认 1024)
+    dimension: ${VECTOR_DIMENSION:1024}
 
 logging:
   level:

@@ -19,6 +19,10 @@ $vars = Read-EnvFile (Join-Path $PSScriptRoot '..\NestJS\.env')
 # 历史上曾明文提交进 git 已泄露,严禁再写回任何被跟踪文件
 $gwKeys = Read-EnvFile (Join-Path $PSScriptRoot '.env')
 
+# 渠道 apiKey 加密主密钥(32 字节 Base64,生成: openssl rand -base64 32)
+# 同样只放本目录 .env;未配置则库中密钥保持明文并启动告警,配置后重启自动完成明文迁移
+$env:GATEWAY_API_KEY_ENCRYPTION_KEY = $gwKeys['GATEWAY_API_KEY_ENCRYPTION_KEY']
+
 $env:DB_HOST = $vars['DB_HOST'];         if (-not $env:DB_HOST) { $env:DB_HOST = 'localhost' }
 $env:DB_PORT = $vars['DB_PORT'];         if (-not $env:DB_PORT) { $env:DB_PORT = '3306' }
 $env:DB_USERNAME = $vars['DB_USERNAME']; if (-not $env:DB_USERNAME) { $env:DB_USERNAME = 'root' }

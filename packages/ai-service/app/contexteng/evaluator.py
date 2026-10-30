@@ -54,22 +54,25 @@ async def run_retrieval_eval(
     k = top_k if top_k is not None else cfg["top_k"]
     th = threshold if threshold is not None else cfg["threshold"]
 
+    # 业务库 session 只读 cx_eval_cases;检索走 RAG 存储会话(向量库已与业务库分离)
     cases = (await session.execute(
         select(CxEvalCase).where(CxEvalCase.status == "enabled")
     )).scalars().all()
+    from app.core.db import rag_session_factory
     details = []
-    for c in cases:
-        case = {"id": c.id, "query": c.query,
-                "expect_doc_ids": c.expect_doc_ids,
-                "expect_contains": c.expect_contains}
-        try:
-            embs = await embed_texts(provider, embed_model, [c.query])
-            hits = await search_chunks(session, user_id, embs[0], query=c.query, top_k=k)
-            hits = [h for h in hits if h.get("score", 0) > th]
-            details.append({**case, **_score_case(case, hits, k)})
-        except Exception as e:
-            details.append({**case, "error": str(e), "recall": None,
-                            "precision": 0.0, "hit_count": 0})
+    async with rag_session_factory()() as rag_s:
+        for c in cases:
+            case = {"id": c.id, "query": c.query,
+                    "expect_doc_ids": c.expect_doc_ids,
+                    "expect_contains": c.expect_contains}
+            try:
+                embs = await embed_texts(provider, embed_model, [c.query])
+                hits = await search_chunks(rag_s, user_id, embs[0], query=c.query, top_k=k)
+                hits = [h for h in hits if h.get("score", 0) > th]
+                details.append({**case, **_score_case(case, hits, k)})
+            except Exception as e:
+                details.append({**case, "error": str(e), "recall": None,
+                                "precision": 0.0, "hit_count": 0})
     n = len(details)
     recalls = [d["recall"] for d in details if d.get("recall") is not None]
     precisions = [d["precision"] for d in details if d.get("recall") is not None or d.get("error") is None]

@@ -3,6 +3,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
 import { ScheduleModule } from '@nestjs/schedule';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { AdminProxyModule } from './admin-proxy/admin-proxy.module';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AsrModule } from './asr/asr.module';
@@ -43,6 +44,8 @@ import { DbLoggerService } from './logging/db-logger.service';
     ModelsModule,
     FilesModule,
     AsrModule,
+    // 管理端统一入口:ServerManegeUI 对 model-gateway/ai-service 的请求经此中转
+    AdminProxyModule,
   ],
   controllers: [AppController],
   providers: [

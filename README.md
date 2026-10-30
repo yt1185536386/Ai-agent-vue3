@@ -15,14 +15,14 @@ packages/
 
 ## 环境要求
 
-| 工具 | 版本 | 用于 |
-|---|---|---|
-| Node.js | ≥ 20 | 两个前端 + NestJS |
-| Python | ≥ 3.11 | ai-service、eval |
-| JDK | 21 | model-gateway、rag-service |
-| Maven | 3.9+ | Java 构建 |
-| MySQL | 8.x | NestJS(仅需要一个空库) |
-| Docker | 可选 | rag-service 的 pgvector |
+| 工具      | 版本     | 用于                        |
+| ------- | ------ | ------------------------- |
+| Node.js | ≥ 20   | 两个前端 + NestJS             |
+| Python  | ≥ 3.11 | ai-service、eval           |
+| JDK     | 21     | model-gateway、rag-service |
+| Maven   | 3.9+   | Java 构建                   |
+| MySQL   | 8.x    | NestJS(仅需要一个空库)           |
+| Docker  | 可选     | rag-service 的 pgvector    |
 
 ## 快速开始
 
@@ -37,23 +37,24 @@ cp packages/my-vue-app-ts/.env.example packages/my-vue-app-ts/.env
 ```
 
 关键约定:
-- `NESTJS_SERVICE_KEY`(NestJS 与 ai-service)与 `GATEWAY_SERVICE_KEY`(model-gateway)
+
+- `NESTJS_SERVICE_KEY`(NestJS 与 ai-service)与 `GATEWAY_SERVICE_KEY`(model-gateway)  
   必须**同值**——这是 NestJS/ai-service → Java 网关的内部调用凭据,Java 侧未配置会直接拒绝服务
-- model-gateway 的 JWT 密钥(`gateway.jwt.secret`,见其 application.yml)与 NestJS 的
+- model-gateway 的 JWT 密钥(`gateway.jwt.secret`,见其 application.yml)与 NestJS 的  
   `JWT_SECRET` 必须**同值**——JWT 由 NestJS 签发、Java 只校验
-- ai-service 未配置模型渠道时会用 `.env` 里的 `MODEL_*` 兜底,配好渠道后以
+- ai-service 未配置模型渠道时会用 `.env` 里的 `MODEL_*` 兜底,配好渠道后以  
   管理端维护的 channels 表为准
 
 ### 1. 数据库
 
-NestJS 使用 MySQL,建一个空库即可(表结构由 `DB_SYNCHRONIZE=true` 自动创建,
+NestJS 使用 MySQL,建一个空库即可(表结构由 `DB_SYNCHRONIZE=true` 自动创建,  
 **生产环境必须改 false 并走 migration**):
 
 ```sql
 CREATE DATABASE ai_agent DEFAULT CHARACTER SET utf8mb4;
 ```
 
-首次启动 NestJS 会自动播种超级管理员:`eric` / 密码取 `SEED_ADMIN_PASSWORD`
+首次启动 NestJS 会自动播种超级管理员:`eric` / 密码取 `SEED_ADMIN_PASSWORD`  
 环境变量(未配置时为开发默认值 `eric123`,**部署环境务必显式配置**)。
 
 ### 2. 启动各服务(建议顺序)
@@ -94,39 +95,39 @@ npm install && npm run dev        # http://localhost:26013
 
 启动后自查(端口通即服务就绪):
 
-| 服务 | 端口 | 健康检查 |
-|---|---|---|
-| model-gateway | 26015 | `curl http://localhost:26015/health` |
-| ai-service | 26010 | `curl http://localhost:26010/docs`(Swagger) |
-| NestJS BFF | 26011 | `curl http://localhost:26011` |
-| 业务前端 | 26012 | 浏览器打开 |
-| 管理端 | 26013 | 浏览器打开 |
-| rag-service | 5432 | `docker compose ps` |
+| 服务            | 端口    | 健康检查                                        |
+| ------------- | ----- | ------------------------------------------- |
+| model-gateway | 26015 | `curl http://localhost:26015/health`        |
+| ai-service    | 26010 | `curl http://localhost:26010/docs`(Swagger) |
+| NestJS BFF    | 26011 | `curl http://localhost:26011`               |
+| 业务前端          | 26012 | 浏览器打开                                       |
+| 管理端           | 26013 | 浏览器打开                                       |
+| rag-service   | 5432  | `docker compose ps`                         |
 
-运行日志会自动写入 MySQL 各服务独立表(`log_nestjs` / `log_ai_service` /
+运行日志会自动写入 MySQL 各服务独立表(`log_nestjs` / `log_ai_service` /  
 `log_model_gateway`,见下文「运行日志落库」),排错时直接查表。
 
 ### 3. 首次配置
 
-1. 管理端登录(超管账号见上),在「模型渠道」里创建渠道
+1. 管理端登录(超管账号见上),在「模型渠道」里创建渠道  
    (名称/真实地址/密钥——密钥只存服务端,永不下发前端)
-2. 业务前端登录后即可对话;上传文档走「文档管理」,Agent 会通过
+2. 业务前端登录后即可对话;上传文档走「文档管理」,Agent 会通过  
    `search_docs` 工具自主检索
 
 ## 运行日志落库(MySQL)
 
-三个后端服务的运行日志在控制台照常输出的同时,批量写入 MySQL(`ai_agent` 库)各自的表,
+三个后端服务的运行日志在控制台照常输出的同时,批量写入 MySQL(`ai_agent` 库)各自的表,  
 结构同构:`level / context / message / meta / created_at`。
 
-| 服务 | 表 | 写入方实现 |
-|---|---|---|
-| NestJS BFF | `log_nestjs` | `DbLoggerService`(全局 logger,2s 攒批) |
-| ai-service | `log_ai_service` | `app/dblog.py`(pymysql + 守护线程,复用 `DATABASE_URL`) |
-| model-gateway | `log_model_gateway` | `MysqlLogAppender`(自定义 Logback Appender) |
+| 服务            | 表                   | 写入方实现                                            |
+| ------------- | ------------------- | ------------------------------------------------ |
+| NestJS BFF    | `log_nestjs`        | `DbLoggerService`(全局 logger,2s 攒批)               |
+| ai-service    | `log_ai_service`    | `app/dblog.py`(pymysql + 守护线程,复用 `DATABASE_URL`) |
+| model-gateway | `log_model_gateway` | `MysqlLogAppender`(自定义 Logback Appender)         |
 
 - 表均自动创建;生产环境(`DB_SYNCHRONIZE=false`)预建用 `packages/NestJS/sql/log_tables.sql`
 - 失败一律静默降级(只写 stderr):MySQL 不可用时行为与未改造前完全一致,绝不影响业务
-- Java 网关连接信息优先读 `LOG_DB_URL / LOG_DB_USERNAME / LOG_DB_PASSWORD`,未配置时
+- Java 网关连接信息优先读 `LOG_DB_URL / LOG_DB_USERNAME / LOG_DB_PASSWORD`,未配置时  
   回退解析同仓库 `NestJS/.env` 的 `DB_*`
 - 常用查询:按时间段排错 `SELECT * FROM log_ai_service WHERE created_at > NOW() - INTERVAL 1 HOUR AND level IN ('error','warn') ORDER BY created_at DESC;`
 

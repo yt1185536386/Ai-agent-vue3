@@ -18,14 +18,13 @@ export default defineConfig({
   server: {
     port: 26013,
     proxy: {
-      // ai-service(Prompt 工程 / Context 工程,26010)——
-      // 必须放在 '/v1' 之前,vite 按声明顺序匹配前缀
-      '/v1/pe': 'http://localhost:26010',
-      '/v1/cx': 'http://localhost:26010',
-      // Java 网关 model-gateway(模型出口,26015)
-      '/api': 'http://localhost:26015',
-      '/v1': 'http://localhost:26015',
-      // NestJS 后端(模型管理 / 调用日志在 NestJS 侧)
+      // 管理端统一入口:所有请求经 NestJS(26011)中转,不再直连 26015/26010
+      // —— /api/** 由 NestJS 代理到 model-gateway(渠道/策略/告警/统计/调试台)
+      // —— /v1/pe /v1/cx 由 NestJS 代理到 ai-service(Prompt/Context 工程)
+      '/api': 'http://localhost:26011',
+      '/v1/pe': 'http://localhost:26011',
+      '/v1/cx': 'http://localhost:26011',
+      // NestJS 自身业务接口(组织/权限/登录,历史路径保留 /nestjs 前缀)
       '/nestjs': {
         target: 'http://localhost:26011',
         rewrite: (p) => p.replace(/^\/nestjs/, ''),

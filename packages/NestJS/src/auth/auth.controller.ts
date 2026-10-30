@@ -50,6 +50,12 @@ export class LoginDto {
   password: string;
 }
 
+export class RefreshDto {
+  @IsString()
+  @MinLength(1)
+  refresh_token: string;
+}
+
 @Controller('auth')
 @SetMetadata('isPublic', true)
 export class AuthController {
@@ -63,6 +69,12 @@ export class AuthController {
   @Post('login')
   async login(@Body() dto: LoginDto, @Ip() ip: string) {
     return this.authService.login(dto, ip);
+  }
+
+  /** access token 过期后凭 refresh token 换新(滑动续期,双 token 同时换发) */
+  @Post('refresh')
+  async refresh(@Body() dto: RefreshDto) {
+    return this.authService.refresh(dto.refresh_token);
   }
 
   @Get('me')

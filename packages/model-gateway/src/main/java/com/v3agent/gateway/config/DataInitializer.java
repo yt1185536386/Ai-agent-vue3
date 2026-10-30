@@ -2,6 +2,7 @@ package com.v3agent.gateway.config;
 
 import com.v3agent.gateway.alert.AlertRuleEntity;
 import com.v3agent.gateway.alert.AlertRuleRepository;
+import com.v3agent.gateway.crypto.ApiKeyEncryptionService;
 import com.v3agent.gateway.invoke.InvokeLogEntity;
 import com.v3agent.gateway.invoke.InvokeLogRepository;
 import com.v3agent.gateway.ratelimit.PolicyEntity;
@@ -30,6 +31,7 @@ public class DataInitializer implements ApplicationRunner {
     private final PolicyRepository policyRepository;
     private final AlertRuleRepository alertRuleRepository;
     private final InvokeLogRepository invokeLogRepository;
+    private final ApiKeyEncryptionService encryptionService;
 
     @Value("${gateway.seed.enabled:true}")
     private boolean seedEnabled;
@@ -72,7 +74,7 @@ public class DataInitializer implements ApplicationRunner {
             c.setChannelKey("company");
             c.setProvider("openai");
             c.setBaseUrl(companyBaseUrl.replaceAll("/+$", ""));
-            c.setApiKey(companyApiKey.isBlank() ? "sk-please-config-me" : companyApiKey);
+            c.setApiKey(encryptionService.encrypt(companyApiKey.isBlank() ? "sk-please-config-me" : companyApiKey));
             c.setModels(toJsonArray(companyModels));
             c.setPriority(1);
             c.setEnableSearch(false);
@@ -88,7 +90,7 @@ public class DataInitializer implements ApplicationRunner {
             c.setChannelKey("bailian");
             c.setProvider("qwen");
             c.setBaseUrl(bailianBaseUrl.replaceAll("/+$", ""));
-            c.setApiKey(bailianApiKey.isBlank() ? "sk-please-config-me" : bailianApiKey);
+            c.setApiKey(encryptionService.encrypt(bailianApiKey.isBlank() ? "sk-please-config-me" : bailianApiKey));
             c.setModels(toJsonArray(bailianModels));
             c.setPriority(2);
             c.setEnableSearch(true);
@@ -177,7 +179,7 @@ public class DataInitializer implements ApplicationRunner {
         channel.setName("公司模型");
         channel.setProvider("openai");
         channel.setBaseUrl("https://api.openai.com/v1");
-        channel.setApiKey("sk-please-config-me");
+        channel.setApiKey(encryptionService.encrypt("sk-please-config-me"));
         channel.setModels("[\"gpt-4o\",\"gpt-4o-mini\",\"gpt-3.5-turbo\"]");
         channel.setRemark("种子渠道:请在仓库管理中修改 baseUrl/apiKey 后启用真实调用");
         channelRepository.save(channel);

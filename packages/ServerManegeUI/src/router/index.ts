@@ -18,6 +18,7 @@ const router = createRouter({
       children: [
         { path: 'dashboard', name: 'dashboard', component: () => import('@/views/Dashboard/index.vue'), meta: { title: '数据看板', perm: 'super' } },
         { path: 'invoke', name: 'invoke', component: () => import('@/views/ModelInvoke/index.vue'), meta: { title: '模型调试台' } },
+        { path: 'route-debug', name: 'route-debug', component: () => import('@/views/RouteDebug/index.vue'), meta: { title: '智能路由调试' } },
         { path: 'profile', name: 'profile', component: () => import('@/views/PersonalCenter/index.vue'), meta: { title: '个人中心' } },
         { path: 'channels', name: 'channels', component: () => import('@/views/Channels/index.vue'), meta: { title: '渠道管理', perm: 'super' } },
         { path: 'users', name: 'users', component: () => import('@/views/Users/index.vue'), meta: { title: '用户管理', perm: ['dept:member', '_manager'] } },

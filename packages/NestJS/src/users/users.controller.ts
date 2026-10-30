@@ -18,9 +18,14 @@ import { CreateUserDto, UpdateUserDto } from './users.dto';
 /** PermissionGuard 校验通过后注入的完整用户实体 */
 type AuthedRequest = Request & { currentUser: User };
 
-/** HITL 审批结果: ai-service 审批通过后带 X-HITL: approved */
+/** HITL 审批结果: ai-service 审批通过后带 X-HITL: approved。
+ * 仅服务密钥调用(JwtAuthGuard 标记 serviceCall)采信该头 ——
+ * 浏览器直调伪造它只能污染审计标签,不放大权限,但也不应被采信 */
 function outcomeOf(req: Request): AuditOutcome {
-  return req.headers['x-hitl'] === 'approved' ? 'approved' : 'auto';
+  const serviceCall = (req as Request & { serviceCall?: boolean }).serviceCall;
+  return serviceCall && req.headers['x-hitl'] === 'approved'
+    ? 'approved'
+    : 'auto';
 }
 
 @Controller('v1/users')

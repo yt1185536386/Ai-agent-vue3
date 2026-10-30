@@ -2,7 +2,9 @@
 
 仓库工具组、用户权限工具组与入口守门子图已随旧权限体系一并移除
 (2026-08 权限重构:旧 roles/temp_permissions 体系废除),
-Agent = 基础工具 + (有 embed 配置时)RAG 检索工具。
+Agent = 基础工具 + (有 embed 配置时)RAG 检索工具 + (配置了 env 时)
+外部知识库/团队工具 + (配置了 MCP_SERVERS 时)第三方 MCP 工具(app/mcpext/,
+内外分治:内部工具不走 MCP,第三方工具才走)。
 
 运行框架在本包(app/agent/:模型客户端 / prompt / ReAct 循环 / SSE / 加工),
 基础工具在 app/tools/;公开符号统一由 app/agent/__init__.py 再导出。
@@ -11,14 +13,15 @@ from app.agent.client import build_chat
 from app.agent.loop import make_agent
 from app.tools import (
     BASE_TOOLS,
-    build_external_kb_tool,
+    build_internal_kb_tool,
+    build_public_kb_tool,
     build_query_team_members_tool,
     build_rag_tool,
     build_team_member_tool,
 )
 
 
-def build_agent(
+async def build_agent(
     provider: dict,
     model: str,
     body: dict,
@@ -39,10 +42,14 @@ def build_agent(
     if user_id and embed_provider and embed_provider.get("base_url"): # 如果有嵌入配置
         tools.append(build_rag_tool(user_id, embed_provider, embed_model)) # 添加 RAG 工具
     # 普通提问:不添加 RAG 工具
-    # 外部知识库工具:仅当配置了 rag-service 地址时挂载(把一个独立知识库挂载进来,Agent 按场景触发)
+    # 双知识库系统:各自配置了 BASE_URL 才挂载(独立知识库挂进来,Agent 按问题场景自主选择)
+    # - 内部知识库(Java rag-service):内部制度/项目文档/团队专属资料,按用户归属隔离
     import os
-    if user_id and os.getenv("RAG_SERVICE_BASE_URL"):
-        tools.append(build_external_kb_tool(user_id))
+    if user_id and os.getenv("INTERNAL_KB_BASE_URL"):
+        tools.append(build_internal_kb_tool(user_id))
+    # - 公共知识库(Python RAG):公共共享资料,混合检索+Rerank 精排
+    if user_id and os.getenv("PUBLIC_KB_BASE_URL"):
+        tools.append(build_public_kb_tool(user_id))
 
     # HITL 写工具:配置了 NestJS 业务地址与内部密钥时挂载"调整团队成员职级"。
     # 该工具在内部 interrupt 挂起走人工审批,审批通过后调 NestJS users 接口落库。
@@ -51,6 +58,23 @@ def build_agent(
         tools.append(build_query_team_members_tool(user_id))
         # 写操作:调整成员职级(人工审批后执行)
         tools.append(build_team_member_tool(user_id))
+
+    # 第三方 MCP 工具(配置驱动,内外分治:以上内部工具不走 MCP)。
+    # fail-soft:server 不可达仅降级少工具,不影响主链路;
+    # 与内部工具重名者跳过,防 bind_tools schema 冲突(OpenAI 要求工具名唯一)。
+    if user_id:
+        import logging
+        from app.mcpext import get_mcp_tools
+        log = logging.getLogger(__name__)
+        existing = {t.name for t in tools}
+        mcp_tools = await get_mcp_tools(user_id, username=provider.get("username", ""))
+        for tool in mcp_tools:
+            if tool.name in existing:
+                server = (getattr(tool, "metadata", None) or {}).get("mcp_server", "unknown")
+                log.warning("内部工具与 MCP 工具重名,内部工具优先,跳过 %s.%s", server, tool.name)
+                continue
+            tools.append(tool)
+            existing.add(tool.name)
 
     return make_agent(build_chat(provider, model, body), tools, checkpointer)
 

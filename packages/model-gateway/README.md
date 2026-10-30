@@ -35,6 +35,21 @@
 | 仓库管理 | `repo` | 模型渠道接入点:baseUrl/apiKey/模型列表/channelKey/优先级/启停;`X-Channel-Key` 头按 key 精确路由,缺省按模型列表匹配 |
 | 限流熔断 | `ratelimit` | 令牌桶限流(QPM/TPM,全局/用户/渠道维度)+ 滑动窗口失败率熔断 |
 | 模型调用 | `invoke` | `/v1/chat/completions`(SSE 流式原生透传)/ `/v1/embeddings` / `/v1/models`,计量落库(`invoke_logs`,流式从流末 usage 块提取真实 token 用量) |
+| 故障转移 | `invoke` | 同模型候选链,连接/超时/408/429/部分5xx 才切换;非流式响应已返回后不重试,流式仅输出前切换 |
+
+### 故障转移配置
+
+```bash
+MODEL_FALLBACK_ENABLED=true   # 显式渠道也以其为首选,可切到其他同模型渠道
+MODEL_FALLBACK_MAX_ATTEMPTS=2 # 含主渠道的最大尝试数,默认主+备一次
+```
+
+每次尝试独立执行渠道限流和 TPM 预扣,失败释放预扣;同一 Request ID 下每次尝试
+分别写 `invoke_logs`,可直接看出 primary → backup 的实际链路。业务 4xx、401、403
+不切换,避免掩盖请求或权限配置错误。
+
+ai-service 侧另有 `MODEL_STRICT_GATEWAY=true`(见 `.env.example`):开启后,渠道元数据
+接口故障也禁止通过环境变量直连上游绕过本网关。
 | 数据概览 | `stats` | 看板聚合:调用量/Token/QPM/TPM/错误率/用户×模型分布/趋势 |
 
 ## 运行

@@ -46,7 +46,8 @@ export class AuthService {
       displayName: dto.displayName ?? dto.username,
     });
     const access_token = this.signToken(user);
-    return { access_token, user };
+    const refresh_token = this.signRefreshToken(user);
+    return { access_token, refresh_token, user };
   }
 
   async login(dto: LoginDto, clientIp = '') {
@@ -69,7 +70,47 @@ export class AuthService {
     await this.usersService.updateLastLogin(user.id);
     const safe = this.usersService.toSafe(user);
     const access_token = this.signToken(safe);
-    return { access_token, user: safe };
+    const refresh_token = this.signRefreshToken(safe);
+    return { access_token, refresh_token, user: safe };
+  }
+
+  /**
+   * 用 refresh token 换发新 access token(滑动续期:同时换发新 refresh token)。
+   * 校验点:type claim 必须是 refresh、用户存在且未禁用、签发时间不早于
+   * 最近改密时间(改密后旧 refresh token 与旧 access token 同样立即失效)。
+   */
+  async refresh(refreshToken: string) {
+    let payload: { sub?: string; iat?: number; type?: string };
+    try {
+      payload = await this.jwtService.verifyAsync(refreshToken, {
+        secret: this.config.get('JWT_SECRET'),
+      });
+    } catch {
+      throw new UnauthorizedException('refresh token 无效或已过期,请重新登录');
+    }
+    if (payload.type !== 'refresh' || !payload.sub) {
+      throw new UnauthorizedException('凭证类型错误,请使用 refresh token');
+    }
+    const user = await this.usersService.findById(payload.sub);
+    if (!user) {
+      throw new UnauthorizedException('用户不存在');
+    }
+    if (user.status !== 1) {
+      throw new UnauthorizedException('账号已被禁用');
+    }
+    if (
+      payload.iat &&
+      user.passwordChangedAt &&
+      payload.iat * 1000 < user.passwordChangedAt.getTime()
+    ) {
+      throw new UnauthorizedException('密码已修改,请重新登录');
+    }
+    const safe = this.usersService.toSafe(user);
+    return {
+      access_token: this.signToken(safe),
+      refresh_token: this.signRefreshToken(safe),
+      user: safe,
+    };
   }
 
   async me(userId: string) {
@@ -85,12 +126,30 @@ export class AuthService {
       {
         sub: user.id,
         username: user.username,
+        // type 区分 access/refresh,验签侧拒绝拿 refresh token 当 access token 用
+        type: 'access',
         // jti:token 唯一标识,为后续吊销(黑名单/登出)预留
         jti: randomUUID(),
       },
       {
         secret: this.config.get('JWT_SECRET'),
-        expiresIn: this.config.get('JWT_EXPIRES_IN') || '7d',
+        // access token 短有效(默认 12h),长期会话靠 /auth/refresh 滑动续期
+        expiresIn: this.config.get('JWT_EXPIRES_IN') || '12h',
+      },
+    );
+  }
+
+  private signRefreshToken(user: SafeUser): string {
+    return this.jwtService.sign(
+      {
+        sub: user.id,
+        username: user.username,
+        type: 'refresh',
+        jti: randomUUID(),
+      },
+      {
+        secret: this.config.get('JWT_SECRET'),
+        expiresIn: this.config.get('JWT_REFRESH_EXPIRES_IN') || '30d',
       },
     );
   }

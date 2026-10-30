@@ -18,7 +18,8 @@ import { BRUTE_FORCE_STORE, bruteForceStoreFactory } from './brute-force.store';
       useFactory: (config: ConfigService) => ({
         secret: config.get('JWT_SECRET'),
         signOptions: {
-          expiresIn: config.get('JWT_EXPIRES_IN') || '7d',
+          // access token 短有效(默认 12h);AuthService.signToken 会显式覆盖
+          expiresIn: config.get('JWT_EXPIRES_IN') || '12h',
         },
       }),
     }),

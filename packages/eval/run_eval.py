@@ -64,8 +64,9 @@ async def main(argv=None) -> int:
     if args.export_retrieval:
         path, n = await export_retrieval_suite()
         print(f"已从 cx_eval_cases 导出 {n} 条 enabled 用例 → {path}")
-        from app.db import dispose_db
+        from app.core.db import dispose_db, dispose_rag_db
         await dispose_db()
+        await dispose_rag_db()
         return 0
 
     judge_provider = args.judge_provider or args.provider
@@ -114,8 +115,9 @@ async def main(argv=None) -> int:
 
     if not summaries:
         print("\n===== 无可用套件,未执行评测 =====")
-        from app.db import dispose_db
+        from app.core.db import dispose_db, dispose_rag_db
         await dispose_db()
+        await dispose_rag_db()
         return 2
 
     total_passed = sum(s["passed"] for s in summaries)
@@ -131,9 +133,10 @@ async def main(argv=None) -> int:
         done = await upload_metrics(summaries)
         if done:
             print(f"离线指标已上板:{', '.join(done)}(cx/pe_metrics_daily)")
-    # 释放 DB 连接池,避免退出时 aiomysql 在已关闭的事件循环上报析构异常
-    from app.db import dispose_db
+    # 释放 DB 连接池,避免退出时 aiomysql/asyncpg 在已关闭的事件循环上报析构异常
+    from app.core.db import dispose_db, dispose_rag_db
     await dispose_db()
+    await dispose_rag_db()
     return 0 if total_passed == total else 1
 
 

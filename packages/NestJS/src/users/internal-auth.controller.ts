@@ -65,6 +65,8 @@ export class InternalAuthController {
       jobLevelId: user.jobLevel?.id ?? null,
       departmentId: user.department?.id ?? null,
       lastLoginAt: user.lastLoginAt ?? null,
+      // 网关侧用它和 JWT iat 比较,改密后旧 token 立即失效
+      passwordChangedAt: user.passwordChangedAt ?? null,
       permissionCodes: [...codes],
     };
   }

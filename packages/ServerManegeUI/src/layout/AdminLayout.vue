@@ -26,6 +26,10 @@
           <el-icon><ChatDotRound /></el-icon
           ><template #title>模型调试台</template>
         </el-menu-item>
+        <el-menu-item index="/route-debug">
+          <el-icon><Guide /></el-icon
+          ><template #title>智能路由调试</template>
+        </el-menu-item>
 
         <template v-if="showOrgGroup">
           <div v-if="!collapsed" class="menu-group">资源管理</div>

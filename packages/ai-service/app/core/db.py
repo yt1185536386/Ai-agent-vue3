@@ -100,6 +100,68 @@ async def create_tables() -> None:
         await conn.run_sync(Base.metadata.create_all)
 
 
+# ---------- RAG 向量库(Postgres+pgvector,与业务库物理分离) ----------
+# 职责边界:基础/业务数据(conversations/messages/pe_*/cx_* 等)在 MySQL;
+# 向量类内容(内置 RAG documents/chunks)在 PG ai_rag 库,同库单事务保证入库原子性。
+_rag_engine = None
+_RagSessionLocal: Optional[async_sessionmaker[AsyncSession]] = None
+_storage: str = "mysql"  # 启动时锁定(postgres|mysql),避免运行中改 env 两库混写
+
+
+def set_storage(storage: str) -> None:
+    """启动时锁定 RAG 存储选择(postgres|mysql);engine.search_chunks 等据此分发"""
+    global _storage
+    _storage = "postgres" if storage == "postgres" else "mysql"
+
+
+def rag_storage() -> str:
+    """当前 RAG 存储选择(postgres=向量库 PG,mysql=业务库旧路径)"""
+    return _storage
+
+
+def init_rag_db(rag_database_url: str) -> None:
+    """启动时调用:创建 RAG 向量库 engine(postgresql+asyncpg)"""
+    global _rag_engine, _RagSessionLocal
+    _rag_engine = create_async_engine(rag_database_url, echo=False)
+    _RagSessionLocal = async_sessionmaker(_rag_engine, expire_on_commit=False)
+
+
+def rag_session_factory() -> Optional[async_sessionmaker[AsyncSession]]:
+    """RAG 当前存储的会话工厂(工具/脚本/端点统一入口,依 storage 分发):
+    postgres → 向量库 PG;mysql → 业务库(旧 JSON 全表扫描路径)"""
+    return _RagSessionLocal if _storage == "postgres" else _SessionLocal
+
+
+async def get_rag_session() -> AsyncIterator[AsyncSession]:
+    """RAG 存储的 FastAPI 依赖注入(/v1/documents、/v1/rag/search 用)"""
+    sm = rag_session_factory()
+    if sm is None:
+        raise RuntimeError("RAG 存储未初始化,请检查 RAG_STORAGE/RAG_DATABASE_URL 配置")
+    async with sm() as session:
+        yield session
+
+
+async def create_rag_tables() -> None:
+    """向量库初始化(幂等):pgvector 扩展 + documents/chunks 表 + HNSW 余弦索引"""
+    from sqlalchemy import text as _text
+
+    from app.rag.pg_models import PgBase
+
+    if _rag_engine is None:
+        raise RuntimeError("RAG PG 未初始化,请先调用 init_rag_db()")
+    async with _rag_engine.begin() as conn:
+        await conn.execute(_text("CREATE EXTENSION IF NOT EXISTS vector"))
+        await conn.run_sync(PgBase.metadata.create_all)
+
+
+async def dispose_rag_db() -> None:
+    """释放向量库连接池(脚本类调用方退出前调用)"""
+    global _rag_engine
+    if _rag_engine is not None:
+        await _rag_engine.dispose()
+        _rag_engine = None
+
+
 # ---------- 业务操作 ----------
 def new_conv_id() -> str:
     return uuid.uuid4().hex

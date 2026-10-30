@@ -10,6 +10,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Not, Repository } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
+import { randomBytes } from 'crypto';
 import { DeptPosition, User, UserStatus } from './users.entity';
 import { JobLevel } from './job-level.entity';
 import { Department } from './department.entity';
@@ -19,6 +20,7 @@ import { UserPermissionGrant } from './user-permission.entity';
 import { ALL_PERM_CODES, PERMISSION_SEEDS } from './permission-codes';
 import { AuditLog } from '../audit/audit-log.entity';
 import { AuditService } from '../audit/audit.service';
+import { GatewayEvictService } from './gateway-evict.service';
 import {
   CreateDepartmentDto,
   CreateJobLevelDto,
@@ -95,6 +97,7 @@ export class UsersService implements OnModuleInit {
     @InjectRepository(AuditLog)
     private readonly auditRepository: Repository<AuditLog>,
     private readonly auditService: AuditService,
+    private readonly gatewayEvict: GatewayEvictService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -221,10 +224,12 @@ export class UsersService implements OnModuleInit {
     const office = await this.getPresidentOffice();
     const top = office ? await this.getTopJobLevelOf(office.id) : null;
     const exists = await this.findByUsername('eric');
-    // 初始密码可用 SEED_ADMIN_PASSWORD 覆盖;默认值仅供本地开发,
-    // 部署/公开环境必须显式配置(启动日志会提示)
-    const seedPassword = process.env.SEED_ADMIN_PASSWORD || 'eric123';
     if (!exists) {
+      // 初始密码:SEED_ADMIN_PASSWORD 显式配置;未配置时生成随机密码
+      // 并在日志中只打印这一次(不再使用硬编码默认值 —— 仓库可推导的
+      // 默认密码等于把超管账号公开)
+      const configured = process.env.SEED_ADMIN_PASSWORD;
+      const seedPassword = configured || randomBytes(12).toString('base64url');
       if (office) await this.demoteOtherManagers(office.id);
       await this.create('eric', seedPassword, {
         displayName: 'Eric',
@@ -234,8 +239,11 @@ export class UsersService implements OnModuleInit {
         deptPosition: DeptPosition.MANAGER,
       });
       this.logger.log(
-        `已创建超级管理员账号 eric / (密码见 SEED_ADMIN_PASSWORD,未配置时为开发默认值)` +
-          `(${PRESIDENT_OFFICE_NAME}总经理 + 最高职级)`,
+        configured
+          ? `已创建超级管理员账号 eric(密码来自 SEED_ADMIN_PASSWORD,` +
+              `${PRESIDENT_OFFICE_NAME}总经理 + 最高职级)`
+          : `已创建超级管理员账号 eric,随机初始密码: ${seedPassword} ` +
+              `(仅打印这一次,请立即登录修改;${PRESIDENT_OFFICE_NAME}总经理 + 最高职级)`,
       );
       return;
     }
@@ -439,6 +447,8 @@ export class UsersService implements OnModuleInit {
     } else {
       this.authCache.clear();
     }
+    // 同步推送 model-gateway 失效其快照缓存,使封禁/改权限/改密实时生效
+    this.gatewayEvict.notifyEvict(userId);
   }
 
   /**
@@ -949,6 +959,8 @@ export class UsersService implements OnModuleInit {
     }
     if (dto.newPassword) {
       patch.passwordHash = await bcrypt.hash(dto.newPassword, 10);
+      // 记录改密时间:早于该时间的旧 JWT(iat)在网关与本地守卫处被拒绝
+      patch.passwordChangedAt = new Date();
       changes.password = '已重置';
     }
 

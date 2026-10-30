@@ -392,4 +392,79 @@ export class ChatService {
       },
     });
   }
+
+  /**
+   * 路由调试(管理端用):调用 ai-service 的 /v1/route/resolve,
+   * 只做 L0/L1 路由决策、不执行聊天链路,返回 { mode, chain, layer, reason }。
+   * L1 分类会真实调用一次分类模型(照常经 model-gateway 计量)。
+   */
+  async routeResolve(
+    body: { message?: string; provider?: string; model?: string; route_mode?: string },
+    userId: string,
+    requestId = '',
+  ): Promise<unknown> {
+    const provider = await this.getUserProvider(userId);
+    if (!provider) {
+      this.throwOpenAIError(
+        '未配置任何可用的模型来源,请联系管理员',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    // L1 分类模型默认取用户当前模型(ROUTER_MODEL 未配置时兜底),
+    // 避免调试端点带空模型名导致分类调用必然失败
+    const userModel = await this.getUserModel(userId);
+    const aiServiceUrl = (
+      this.config.get<string>('AI_SERVICE_URL') ?? 'http://localhost:26010'
+    ).replace(/\/+$/, '');
+    const target = `${aiServiceUrl}/v1/route/resolve`;
+    const serviceKey = this.config.get<string>('NESTJS_SERVICE_KEY');
+    if (!serviceKey) {
+      this.throwOpenAIError(
+        '服务未配置 NESTJS_SERVICE_KEY，无法安全调用 AI 服务',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    let upstream: Response;
+    try {
+      upstream = await fetch(target, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Provider': provider.key,
+          'X-Service-Key': serviceKey,
+          'X-User-Id': userId,
+          ...(requestId ? { 'X-Request-Id': requestId } : {}),
+        },
+        body: JSON.stringify({
+          message: body?.message ?? '',
+          ...(body?.provider ? { provider: body.provider } : {}),
+          model: body?.model || userModel,
+          ...(body?.route_mode ? { route_mode: body.route_mode } : {}),
+        }),
+      });
+    } catch (error) {
+      const reason = this.describeNetworkError(error);
+      this.logger.error(`路由调试连接失败 ${target}: ${reason}`);
+      this.throwOpenAIError(
+        `AI 服务连接失败: ${reason}(${target},请确认 FastAPI 服务已启动)`,
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    const text = await upstream.text();
+    if (!upstream.ok) {
+      this.logger.error(`路由调试调用失败 ${upstream.status}: ${text}`);
+      this.throwOpenAIError(
+        `路由调试调用失败 HTTP ${upstream.status}: ${text}`,
+        upstream.status >= 400 && upstream.status < 600
+          ? upstream.status
+          : HttpStatus.BAD_GATEWAY,
+      );
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { raw: text };
+    }
+  }
 }

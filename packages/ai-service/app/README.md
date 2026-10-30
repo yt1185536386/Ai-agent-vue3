@@ -13,7 +13,8 @@ main.py ──────────────┐  入口:对话分流/会�
       ▼            ▼            ▼            ▼
  providers    persistence      rag        agent(ReAct 循环+SSE)
  (模型来源)   (展示轨道落库)  (向量检索)   │
-      │            │            │        ├── tools(function-calling 工具)
+      │            │            │        ├── tools(内部 function-calling 工具)
+      │            │            │        ├── mcpext(第三方 MCP 工具,内外分治)
       │            │            └────────┤
       │            │                     ▼
       │            │        prompteng(Prompt 模板/版本/归因)
@@ -30,6 +31,7 @@ main.py ──────────────┐  入口:对话分流/会�
 | 3 | `agent/`(loop + client) | ~210 | 手写 ReAct LangGraph:reducer/bind_tools/ToolNode 三机制 |
 | 4 | `agent/`(stream) | ~163 | 自定义 SSE 协议怎么从 astream_events 裁剪出来 |
 | 5 | `tools/` | ~200 | function-calling:docstring 写法、错误即文本、动态装配 |
+| 5b | `mcpext/` | ~200 | 第三方 MCP 接入:内外分治、身份头注入、审批垫片 |
 | 6 | `persistence/` | ~110 | 双轨制:推理轨(checkpoint)vs 展示轨(messages) |
 | 7 | `rag/` | ~170 | 向量检索全流程 + 为换 pgvector 预留的接口 |
 | 8 | `prompteng/` | ~900 | 模板版本状态机、缓存热生效、按版本归因 |

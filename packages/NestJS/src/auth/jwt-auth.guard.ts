@@ -48,6 +48,9 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
       safeEqual(serviceKey, configured)
     ) {
       req.user = { userId: impersonateId, username: '' };
+      // 标记服务密钥调用:X-HITL 审批标记等仅供内部服务使用的头以此为准,
+      // 浏览器直调伪造这些头不能污染审计标签
+      (req as unknown as { serviceCall?: boolean }).serviceCall = true;
       return true;
     }
     return super.canActivate(context);

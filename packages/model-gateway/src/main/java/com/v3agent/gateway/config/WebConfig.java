@@ -27,6 +27,9 @@ public class WebConfig implements WebMvcConfigurer {
         // /v1/** OpenAI 兼容入口: 内部服务密钥 + X-User-Id 透传,不校验用户 JWT
         registry.addInterceptor(serviceKeyInterceptor)
                 .addPathPatterns("/v1/**");
+        // /internal/** 服务间内部端点(鉴权缓存失效推送): 同款内部服务密钥保护
+        registry.addInterceptor(serviceKeyInterceptor)
+                .addPathPatterns("/internal/**");
     }
 
     @Override

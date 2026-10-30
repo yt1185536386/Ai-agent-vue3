@@ -1,16 +1,17 @@
-# persistence — 展示轨道持久化
+# persistence — 展示轨道与 HITL 审批持久化
 
-> 双轨制的一半:messages 表(前端气泡的唯一权威)。约 110 行。
+> messages 表负责展示,approval.py 负责审批审计与恢复执行防重;PG checkpoint 仍是图状态权威。
 
 ## 文件地图
 
 | 文件 | 职责 |
 |---|---|
 | `display.py` | 用户/助手消息落库(fail-soft)+ regenerate 截断(显式报错)+ 老会话回填投影 |
+| `approval.py` | `agent_approvals` 审批表;interrupt 登记、PENDING→EXECUTING 原子认领、结果/过期/属主隔离 |
 
 ## 核心设计:双轨制(模块 docstring 原文)
 
-- `checkpoints.db`(SQLite,agent/loop.py)是**推理轨道**唯一权威
+- PG ai_checkpoints(AsyncPostgresSaver,agent/loop.py)是**推理轨道**唯一权威
 - MySQL messages 表是**展示轨道**唯一权威
 - 两端写入全在服务端;前端只带本轮新消息
 

@@ -16,9 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.contexteng import evaluator, metrics
 from app.contexteng import strategy as cx_strategy
-from app.contexteng.models import CxContextSnapshot, CxEvalCase, CxRetrievalEvent
+from app.contexteng.models import CxContextSnapshot, CxEvalCase, CxRetrievalEvent, CxToolCall
 from app.core.db import get_session
 from app.core.deps import require_perm, require_service_key
+from app.persistence import approval as approval_store
 
 router = APIRouter(
     prefix="/v1/cx", tags=["contexteng"],
@@ -133,6 +134,70 @@ async def list_snapshots(
     )).scalars().all()
     return {"total": total, "page": page, "size": size,
             "snapshots": [_serialize_snapshot(s) for s in rows]}
+
+
+# ---------- MCP 工具调用审计 ----------
+
+def _serialize_tool_call(e: CxToolCall) -> dict:
+    return {
+        "id": e.id, "request_id": e.request_id,
+        "user_id": e.user_id, "conversation_id": e.conversation_id,
+        "server_name": e.server_name, "tool_name": e.tool_name,
+        "status": e.status, "args_json": e.args_json,
+        "result_text": e.result_text, "error_message": e.error_message,
+        "latency_ms": e.latency_ms,
+        "created_at": e.created_at.isoformat() if e.created_at else None,
+    }
+
+
+@router.get("/tool-calls")
+async def list_tool_calls(
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=20, ge=1, le=100),
+    request_id: str | None = Query(default=None),
+    user_id: str | None = Query(default=None),
+    conversation_id: str | None = Query(default=None),
+    server_name: str | None = Query(default=None),
+    status: str | None = Query(default=None, pattern="^(success|error)$"),
+    session: AsyncSession = Depends(get_session),
+):
+    """MCP 工具调用审计分页查询;参数已脱敏截断,完整结果不通过该接口暴露。"""
+    conds = []
+    for column, value in (
+        (CxToolCall.request_id, request_id),
+        (CxToolCall.user_id, user_id),
+        (CxToolCall.conversation_id, conversation_id),
+        (CxToolCall.server_name, server_name),
+        (CxToolCall.status, status),
+    ):
+        if value:
+            conds.append(column == value)
+    stmt = select(CxToolCall)
+    count_stmt = select(func.count(CxToolCall.id))
+    for cond in conds:
+        stmt = stmt.where(cond)
+        count_stmt = count_stmt.where(cond)
+    total = (await session.execute(count_stmt)).scalar_one()
+    rows = (await session.execute(
+        stmt.order_by(CxToolCall.created_at.desc())
+        .offset((page - 1) * size).limit(size)
+    )).scalars().all()
+    return {"total": total, "page": page, "size": size,
+            "events": [_serialize_tool_call(e) for e in rows]}
+
+
+@router.get("/approvals")
+async def list_hitl_approvals(
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=20, ge=1, le=100),
+    conversation_id: str | None = Query(default=None),
+    user_id: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+):
+    """HITL 审批审计:状态、决策与执行结果,不包含 checkpoint 内部状态。"""
+    return await approval_store.list_approvals(
+        conversation_id=conversation_id, user_id=user_id,
+        status=status, page=page, size=size)
 
 
 # ---------- 指标 ----------
