@@ -1,5 +1,5 @@
 import axios, { type AxiosResponse } from "axios";
-import { getToken } from "../view/AgentMode/auth";
+import { getToken, tryRefreshToken } from "../view/AgentMode/auth";
 import { extractErrorMessage, handleUnauthorized } from "./utils";
 import type { RequestConfig } from "./types";
 
@@ -23,11 +23,24 @@ request.interceptors.request.use((config) => {
   return config;
 });
 
-// 响应拦截器：仅 401 跳转登录；403(权限不足)由页面展示错误信息
+// 响应拦截器:401 先尝试 refresh 换新并重放一次(access token 12h 短有效,
+// 滑动续期免重复登录);refresh 也失效才跳转登录;403 由页面展示错误信息
 request.interceptors.response.use(
   (response: AxiosResponse) => response,
-  (error) => {
-    if (error.response?.status === 401) {
+  async (error) => {
+    const original = error.config as
+      | (typeof error.config & { _retried?: boolean })
+      | undefined;
+    if (
+      error.response?.status === 401 &&
+      original &&
+      !original._retried &&
+      !(original as unknown as { skipAuth?: boolean }).skipAuth
+    ) {
+      original._retried = true;
+      if (await tryRefreshToken()) {
+        return request(original);
+      }
       handleUnauthorized();
     }
     return Promise.reject(error);

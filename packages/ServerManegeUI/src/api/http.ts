@@ -58,7 +58,7 @@ http.interceptors.response.use(
     }
     return resp
   },
-  (err) => {
+  async (err) => {
     const status = err.response?.status
     const body = err.response?.data
     // NestJS 错误体为 { message } 或 OpenAI 风格 { error: { message } }
@@ -67,6 +67,14 @@ http.interceptors.response.use(
       (body as { message?: string } | undefined)?.message
     const msg = (isApiResponse(body) && body.errMsg) || nestMsg || err.message || '网络错误'
     if (status === 401) {
+      const original = err.config as (typeof err.config & { _retried?: boolean }) | undefined
+      // access token 过期(12h):先 refresh 换新并重放一次;refresh 也失效才登出
+      if (original && !original._retried && !original.url?.includes('/auth/')) {
+        original._retried = true
+        if (await tryRefreshSession()) {
+          return http(original)
+        }
+      }
       const auth = useAuthStore()
       auth.logout()
       router.push({ name: 'login' })
@@ -75,5 +83,34 @@ http.interceptors.response.use(
     return Promise.reject(err)
   },
 )
+
+/** 单 flight 刷新:并发 401 共享同一次 refresh 调用 */
+let refreshing: Promise<boolean> | null = null
+
+function tryRefreshSession(): Promise<boolean> {
+  if (!refreshing) {
+    refreshing = doRefreshSession().finally(() => {
+      refreshing = null
+    })
+  }
+  return refreshing
+}
+
+async function doRefreshSession(): Promise<boolean> {
+  const auth = useAuthStore()
+  if (!auth.refreshToken) return false
+  try {
+    // 直接用 axios 裸调(不经 http 实例):避免拦截器递归,也避免与 modules/auth 循环依赖
+    const resp = await axios.post<{ access_token: string; refresh_token?: string }>(
+      '/nestjs/auth/refresh',
+      { refresh_token: auth.refreshToken },
+    )
+    if (!resp.data?.access_token) return false
+    auth.setTokens(resp.data.access_token, resp.data.refresh_token)
+    return true
+  } catch {
+    return false
+  }
+}
 
 export default http

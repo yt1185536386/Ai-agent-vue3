@@ -1,5 +1,5 @@
 import { computed, ref } from "vue";
-import { clearToken, loadAuth, parseJwt, setToken } from "./auth";
+import { clearToken, loadAuth, parseJwt, setToken, setRefreshToken } from "./auth";
 import { extractErrorMessage, post } from "../../axios";
 
 export function useAuthMixin() {
@@ -33,7 +33,7 @@ export function useAuthMixin() {
     const endpoint = isRegister.value ? "auth/register" : "auth/login";
     isAuthLoading.value = true;
     try {
-      const json = await post<{ access_token: string }>(endpoint, {
+      const json = await post<{ access_token: string; refresh_token?: string }>(endpoint, {
         username: authForm.value.username,
         password: authForm.value.password,
       });
@@ -41,6 +41,10 @@ export function useAuthMixin() {
         throw new Error("响应中缺少 token");
       }
       updateFromToken(json.access_token);
+      // refresh token 用于 access 过期后的滑动续期(见 auth.ts tryRefreshToken)
+      if (json.refresh_token) {
+        setRefreshToken(json.refresh_token);
+      }
       authForm.value = { username: "", password: "" };
     } catch (e: any) {
       authError.value = `失败:${extractErrorMessage(e)}`;

@@ -354,8 +354,8 @@ async function submit() {
   loading.value = true;
   try {
     const { data } = await authApi.login(form.username, form.password);
-    // NestJS 登录响应为原生 { access_token, user } 结构
-    auth.setSession(data.access_token, data.user);
+    // NestJS 登录响应为原生 { access_token, refresh_token, user } 结构
+    auth.setSession(data.access_token, data.user, data.refresh_token);
     // 登录后立即拉取有效权限码(菜单显隐依赖)
     await auth.loadPerms();
     if (form.remember) localStorage.setItem(REMEMBER_KEY, form.username);

@@ -6,6 +6,8 @@ import { config as dotenvConfig } from 'dotenv';
 import { AppModule } from './app.module';
 import { DbLoggerService } from './logging/db-logger.service';
 import { requestIdMiddleware } from './common/request-id.middleware';
+import { securityHeaders } from './common/security-headers.middleware';
+import { RateLimitService } from './common/rate-limit.middleware';
 
 // 无论从哪个 cwd 启动,都读取 NestJS 目录下的 .env
 dotenvConfig({ path: path.resolve(__dirname, '../.env') });
@@ -45,14 +47,25 @@ async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bodyParser: false,
   });
-  app.useBodyParser('json', { limit: '50mb' });
-  app.useBodyParser('urlencoded', { limit: '50mb', extended: true });
+  // JSON 上限需容纳 20MB 图片转 base64 后的膨胀;表单接口单独收紧
+  app.useBodyParser('json', {
+    limit: process.env.REQUEST_BODY_LIMIT || '50mb',
+  });
+  app.useBodyParser('urlencoded', {
+    limit: process.env.REQUEST_FORM_LIMIT || '1mb',
+    extended: true,
+  });
 
   // 运行日志落库:全局 logger 换成 DbLoggerService(控制台照常输出,另批量写 log_nestjs 表)
   app.useLogger(app.get(DbLoggerService));
 
   // 全链路请求 ID:后续转发链路(NestJS → ai-service → model-gateway)按它关联日志
   app.use(requestIdMiddleware);
+
+  // 安全响应头(helmet 核心子集)+ 全局限流(防刷;模型路径另有网关 QPM/TPM)
+  app.use(securityHeaders);
+  // 限流由 Nest provider 管理,便于在 Redis 与进程内存之间切换并在停机时释放连接
+  app.use(app.get(RateLimitService).middleware);
 
   // CORS 白名单:CORS_ORIGINS 逗号分隔;未配置时默认只放行本地开发端口,
   // 生产环境务必显式配置(原先 origin:true 等于全站放开带凭证跨域)

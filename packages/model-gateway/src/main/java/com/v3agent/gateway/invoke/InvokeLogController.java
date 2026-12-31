@@ -60,4 +60,20 @@ public class InvokeLogController {
                         Sort.by(Sort.Direction.DESC, "createdAt")));
         return ApiResponse.page(result.getContent(), result.getTotalElements(), "分页查询调用日志成功");
     }
+
+    /**
+     * 成本汇总(计费报表): 时间窗内按用户/模型两个维度聚合成本。
+     * cost 为调用时按渠道单价计算的快照(元,6 位小数),渠道调价不影响历史账单;
+     * 单价在渠道管理中维护(priceInputPerMillion / priceOutputPerMillion,0 = 不计费)。
+     */
+    @GetMapping("/cost-summary")
+    public ApiResponse<java.util.Map<String, Object>> costSummary(
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime start,
+            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime end) {
+        java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("totalCost", logRepository.totalCost(start, end));
+        body.put("byUser", logRepository.costByUser(start, end));
+        body.put("byModel", logRepository.costByModel(start, end));
+        return ApiResponse.ok(body, "成本汇总查询成功");
+    }
 }

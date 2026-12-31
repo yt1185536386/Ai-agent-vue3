@@ -35,6 +35,13 @@ export function useModels() {
     thinkingEnabled.value = !thinkingEnabled.value;
   };
 
+  // 联网搜索开关(显式开启):后端已改为仅请求体显式 enable_search=true 才搜索,
+  // 渠道级默认不再强制 —— 防每个请求隐性烧搜索 token;默认关闭
+  const searchEnabled = ref(false);
+  const toggleSearch = (): void => {
+    searchEnabled.value = !searchEnabled.value;
+  };
+
   // 智能路由模式(替代旧的 Agent 布尔开关):默认 auto,由服务端
   // L0 规则/L1 小模型分类决定每轮走普通直答还是 Agent 工具链;
   // 用户可强制 normal/agent,全局异常时可由后端 ROUTE_MODE 环境变量一键回滚
@@ -181,6 +188,8 @@ export function useModels() {
     modelCaps,
     thinkingEnabled,
     toggleThinking,
+    searchEnabled,
+    toggleSearch,
     routeMode,
     setRouteMode,
     routeMenuOpen,

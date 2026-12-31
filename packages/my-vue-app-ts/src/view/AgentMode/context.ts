@@ -57,6 +57,9 @@ export interface AgentContext {
   modelCaps: Ref<ModelCaps>;
   thinkingEnabled: Ref<boolean>;
   toggleThinking: () => void;
+  /** 联网搜索开关(显式开启,默认关闭;仅支持搜索的来源生效) */
+  searchEnabled: Ref<boolean>;
+  toggleSearch: () => void;
   /** 智能路由模式:auto 服务端自动选链;normal/agent 用户强制 */
   routeMode: Ref<RouteMode>;
   setRouteMode: (m: RouteMode) => void;

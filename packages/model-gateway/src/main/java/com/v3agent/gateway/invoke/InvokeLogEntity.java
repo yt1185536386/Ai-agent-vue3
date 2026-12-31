@@ -50,6 +50,10 @@ public class InvokeLogEntity {
     @Column(nullable = false)
     private Integer totalTokens = 0;
 
+    /** 本次调用成本(元):调用时按渠道当时单价快照计算,调价不影响历史账单 */
+    @Column(nullable = false, precision = 14, scale = 6)
+    private java.math.BigDecimal cost = java.math.BigDecimal.ZERO;
+
     /** 耗时毫秒 */
     @Column(nullable = false)
     private Long durationMs = 0L;

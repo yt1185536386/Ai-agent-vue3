@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
+import { redisOptions } from '../common/redis.util';
 
 /**
  * 登录防爆破存储抽象(H1 Redis 化,与 model-gateway 的限流存储同模式):
@@ -58,16 +59,17 @@ export class RedisBruteForceStore implements BruteForceStore {
   private readonly client: Redis;
 
   constructor(config: ConfigService) {
-    this.client = new Redis({
-      host: config.get('REDIS_HOST') || 'localhost',
-      port: Number(config.get('REDIS_PORT') || 6379),
-      // Redis 未就绪时拖住请求无意义,快速失败由调用方兜底为「放行登录尝试」
-      maxRetriesPerRequest: 1,
-      connectTimeout: 2_000,
-    });
+    // Redis 未就绪时拖住请求无意义,快速失败由调用方兜底为「放行登录尝试」
+    this.client = new Redis(
+      redisOptions(config, { enableOfflineQueue: false }),
+    );
     this.client.on('error', () => {
       // 静默:连接失败时 getRecord 返回 null,登录流程不受阻(降级为不设防)
     });
+  }
+
+  onModuleDestroy(): void {
+    this.client.disconnect();
   }
 
   private key(key: string) {

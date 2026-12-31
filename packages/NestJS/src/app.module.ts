@@ -1,6 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { ScheduleModule } from '@nestjs/schedule';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AdminProxyModule } from './admin-proxy/admin-proxy.module';
@@ -11,6 +11,9 @@ import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard } from './auth/jwt-auth.guard';
 import { PermissionGuard } from './auth/permission.guard';
+import { CommonModule } from './common/common.module';
+import { ApiResponseInterceptor } from './common/api-response.interceptor';
+import { HttpExceptionFilter } from './common/http-exception.filter';
 import { ChatModule } from './chat/chat.module';
 import { FilesModule } from './files/files.module';
 import { ModelsModule } from './models/models.module';
@@ -20,6 +23,7 @@ import { DbLoggerService } from './logging/db-logger.service';
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
+    CommonModule,
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -31,8 +35,12 @@ import { DbLoggerService } from './logging/db-logger.service';
         password: config.get('DB_PASSWORD'),
         database: config.get('DB_DATABASE'),
         entities: [__dirname + '/**/*.entity{.ts,.js}'],
-        // 自动建表:仅开发环境使用,生产必须 DB_SYNCHRONIZE=false(用 migration)
-        synchronize: (config.get('DB_SYNCHRONIZE') ?? 'true') === 'true',
+        // 自动建表:开发环境默认 true(开箱即建表);
+        // 生产(NODE_ENV=production)未显式配置时强制 false —— 自动改表是事故源,
+        // 生产必须显式 DB_SYNCHRONIZE=false 并用 migration 管理表结构
+        synchronize:
+          (config.get('DB_SYNCHRONIZE') ??
+            (process.env.NODE_ENV === 'production' ? 'false' : 'true')) === 'true',
         logging: false,
       }),
     }),
@@ -50,6 +58,14 @@ import { DbLoggerService } from './logging/db-logger.service';
   controllers: [AppController],
   providers: [
     AppService,
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: ApiResponseInterceptor,
+    },
+    {
+      provide: APP_FILTER,
+      useClass: HttpExceptionFilter,
+    },
     // 全局运行日志:控制台输出 + 批量落库 log_nestjs(main.ts 里 app.useLogger 启用)
     DbLoggerService,
     {

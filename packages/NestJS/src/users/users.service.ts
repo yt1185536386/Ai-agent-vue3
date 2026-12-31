@@ -6,11 +6,14 @@ import {
   Logger,
   NotFoundException,
   OnModuleInit,
+  OnModuleDestroy,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Not, Repository } from 'typeorm';
 import * as bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
+import Redis from 'ioredis';
 import { DeptPosition, User, UserStatus } from './users.entity';
 import { JobLevel } from './job-level.entity';
 import { Department } from './department.entity';
@@ -21,6 +24,7 @@ import { ALL_PERM_CODES, PERMISSION_SEEDS } from './permission-codes';
 import { AuditLog } from '../audit/audit-log.entity';
 import { AuditService } from '../audit/audit.service';
 import { GatewayEvictService } from './gateway-evict.service';
+import { isRedisEnabled, redisOptions } from '../common/redis.util';
 import {
   CreateDepartmentDto,
   CreateJobLevelDto,
@@ -78,7 +82,7 @@ const DEPT_POSITION_LABELS: Record<DeptPosition, string> = {
 };
 
 @Injectable()
-export class UsersService implements OnModuleInit {
+export class UsersService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(UsersService.name);
 
   constructor(
@@ -98,9 +102,11 @@ export class UsersService implements OnModuleInit {
     private readonly auditRepository: Repository<AuditLog>,
     private readonly auditService: AuditService,
     private readonly gatewayEvict: GatewayEvictService,
+    private readonly config: ConfigService,
   ) {}
 
   async onModuleInit(): Promise<void> {
+    this.initAuthCacheSync();
     await this.seedDepartments();
     await this.ensurePresidentOffice();
     await this.migrateJobLevelsToDepartments();
@@ -109,6 +115,11 @@ export class UsersService implements OnModuleInit {
     await this.backfillDepartment();
     await this.backfillJobLevels();
     await this.seedSuperAdmin();
+  }
+
+  onModuleDestroy(): void {
+    this.authCacheSubscriber?.disconnect();
+    this.authCachePublisher?.disconnect();
   }
 
   // ---------- 种子与迁移(全部幂等) ----------
@@ -424,6 +435,10 @@ export class UsersService implements OnModuleInit {
     { at: number; user: User; codes: Set<string> }
   >();
   private readonly AUTH_CACHE_TTL = 30_000;
+  private readonly AUTH_CACHE_CHANNEL = 'nestjs:auth:evict';
+  private authCachePublisher: Redis | null = null;
+  private authCacheSubscriber: Redis | null = null;
+  private lastRedisPublishWarnAt = 0;
 
   /** 读取用户与有效权限码(带快照缓存);用户不存在返回 null */
   async loadAuthContext(
@@ -442,13 +457,75 @@ export class UsersService implements OnModuleInit {
 
   /** 权限/用户变更后调用:未指定 userId 时全量失效鉴权快照缓存 */
   invalidateAuthCache(userId?: string): void {
+    this.clearLocalAuthCache(userId);
+    this.publishAuthCacheInvalidation(userId);
+    // 同步推送 model-gateway 失效其快照缓存,使封禁/改权限/改密实时生效
+    this.gatewayEvict.notifyEvict(userId);
+  }
+
+  private clearLocalAuthCache(userId?: string): void {
     if (userId) {
       this.authCache.delete(userId);
     } else {
       this.authCache.clear();
     }
-    // 同步推送 model-gateway 失效其快照缓存,使封禁/改权限/改密实时生效
-    this.gatewayEvict.notifyEvict(userId);
+  }
+
+  /**
+   * 多实例部署时的缓存失效广播:REDIS_ENABLED=true 才启用。
+   * 写操作在本地清除后发布消息,其余实例收到后清掉各自的快照;
+   * 发布失败只告警,30s TTL 兜底最终一致。
+   */
+  private initAuthCacheSync(): void {
+    if (!isRedisEnabled(this.config)) return;
+    const options = redisOptions(this.config);
+
+    this.authCachePublisher = new Redis(options);
+    this.authCachePublisher.on('error', () => undefined);
+
+    this.authCacheSubscriber = new Redis(options);
+    this.authCacheSubscriber.on('error', () => undefined);
+    this.authCacheSubscriber.on('ready', () => {
+      void this.authCacheSubscriber
+        ?.subscribe(this.AUTH_CACHE_CHANNEL)
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `订阅鉴权缓存失效频道失败: ${(error as Error)?.message ?? String(error)}`,
+          );
+        });
+    });
+    this.authCacheSubscriber.on('message', (channel, message) => {
+      if (channel !== this.AUTH_CACHE_CHANNEL) return;
+      try {
+        const payload = JSON.parse(message) as {
+          all?: boolean;
+          userId?: string | null;
+        };
+        if (payload.all) {
+          this.clearLocalAuthCache();
+        } else if (payload.userId) {
+          this.clearLocalAuthCache(payload.userId);
+        }
+      } catch {
+        // 非法消息忽略:缓存仍会在 TTL 后自然过期
+      }
+    });
+  }
+
+  private publishAuthCacheInvalidation(userId?: string): void {
+    if (!this.authCachePublisher) return;
+    const payload = JSON.stringify({ all: !userId, userId: userId ?? null });
+    void this.authCachePublisher
+      .publish(this.AUTH_CACHE_CHANNEL, payload)
+      .catch((error: unknown) => {
+        const now = Date.now();
+        if (now - this.lastRedisPublishWarnAt > 30_000) {
+          this.lastRedisPublishWarnAt = now;
+          this.logger.warn(
+            `广播鉴权缓存失效失败(将由 30s TTL 兜底): ${(error as Error)?.message ?? String(error)}`,
+          );
+        }
+      });
   }
 
   /**

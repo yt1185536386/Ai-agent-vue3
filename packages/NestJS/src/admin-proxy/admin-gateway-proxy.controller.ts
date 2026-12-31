@@ -2,6 +2,7 @@ import { All, Controller, Logger, Req, Res } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Request, Response as ExpressResponse } from 'express';
 import { RequirePerm } from '../auth/permissions.decorator';
+import { UpstreamClient } from '../common/upstream-client';
 import { PERM_AUTH } from '../users/permission-codes';
 import { proxyForward } from './proxy-forward';
 
@@ -18,7 +19,10 @@ import { proxyForward } from './proxy-forward';
 export class AdminGatewayProxyController {
   private readonly logger = new Logger(AdminGatewayProxyController.name);
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly upstream: UpstreamClient,
+  ) {}
 
   @All('{*splat}')
   proxy(@Req() req: Request, @Res() res: ExpressResponse): Promise<void> {
@@ -26,6 +30,7 @@ export class AdminGatewayProxyController {
       baseUrl:
         this.config.get<string>('MODEL_GATEWAY_URL') ?? 'http://localhost:26015',
       unreachableLabel: '模型网关连接失败',
+      client: this.upstream,
     });
   }
 }

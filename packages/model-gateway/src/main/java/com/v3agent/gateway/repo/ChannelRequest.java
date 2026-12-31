@@ -18,5 +18,8 @@ public record ChannelRequest(
         Boolean supportsTools,
         Integer priority,
         Integer status,
+        /** 计费单价(元/百万 token);不传 = 保持原值/0 */
+        java.math.BigDecimal priceInputPerMillion,
+        java.math.BigDecimal priceOutputPerMillion,
         String remark
 ) {}

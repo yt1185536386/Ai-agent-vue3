@@ -42,6 +42,7 @@ export function useChat(deps: {
   scrollToBottom: (force?: boolean) => Promise<void> | void;
   currentModel: Ref<string>;
   thinkingEnabled: Ref<boolean>;
+  searchEnabled: Ref<boolean>;
   routeMode: Ref<RouteMode>;
   activeConv: Ref<Conversation>;
   activeId: Ref<string>;
@@ -60,6 +61,7 @@ export function useChat(deps: {
     scrollToBottom,
     currentModel,
     thinkingEnabled,
+    searchEnabled,
     routeMode,
     activeConv,
     activeId,
@@ -301,8 +303,11 @@ export function useChat(deps: {
       messages,
       stream: true,
       // 思考模式始终显式传布尔值:不传时上游思考型模型默认开思考,
-      // 必须显式 false 才会关闭;联网搜索仍由后端来源默认处理
+      // 必须显式 false 才会关闭
       enable_thinking: thinkingEnabled.value,
+      // 联网搜索显式传布尔值:仅用户开启才搜索(后端已取消渠道级默认强制,
+      // 防隐性搜索 token 消耗);Agent 链会忽略此字段(联网由显式工具完成)
+      enable_search: searchEnabled.value,
       // 智能路由模式:auto 由服务端 L0/L1 决定链路;normal/agent 为用户强制
       route_mode: routeMode.value,
       // HITL:会话 id 作为 LangGraph thread_id,审批断点按它定位

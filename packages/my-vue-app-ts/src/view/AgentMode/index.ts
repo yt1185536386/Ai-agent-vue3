@@ -117,6 +117,7 @@ export default defineComponent({
       scrollToBottom: navState.scrollToBottom,
       currentModel: modelsState.currentModel,
       thinkingEnabled: modelsState.thinkingEnabled,
+      searchEnabled: modelsState.searchEnabled,
       routeMode: modelsState.routeMode,
       activeConv: conversationsState.activeConv,
       activeId: conversationsState.activeId,

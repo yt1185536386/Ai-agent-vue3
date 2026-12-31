@@ -1,5 +1,6 @@
 package com.v3agent.gateway.repo;
 
+import com.v3agent.gateway.adapter.ProviderAdapterRegistry;
 import com.v3agent.gateway.auth.RequirePermission;
 import com.v3agent.gateway.common.ApiResponse;
 import jakarta.validation.Valid;
@@ -22,6 +23,7 @@ import java.util.List;
 public class ChannelController {
 
     private final ChannelService channelService;
+    private final ProviderAdapterRegistry adapterRegistry;
 
     /** 登录用户可读(模型调用调试台需要渠道/模型下拉) */
     @GetMapping
@@ -45,10 +47,16 @@ public class ChannelController {
 
     public record StatusRequest(Integer status) {}
 
-    public record FetchModelsRequest(String baseUrl, String apiKey, String authType) {}
+    public record FetchModelsRequest(String baseUrl, String apiKey, String authType, String upstreamFormat) {}
 
-    /** 真实调用上游 GET {baseUrl}/models 拉取模型列表(新增/编辑渠道时一键回填,
-     * 渠道卡片上的「获取模型」按钮也走这里) */
+    /** 已安装的协议适配器,管理端只展示真实可用的格式。 */
+    @GetMapping("/formats")
+    @RequirePermission(RequirePermission.AUTH)
+    public ApiResponse<List<String>> formats() {
+        return ApiResponse.ok(adapterRegistry.supportedFormats(), "查询上游协议列表成功");
+    }
+
+    /** 经当前协议的适配器与实例客户端获取模型列表(新增/编辑渠道时一键回填)。 */
     @PostMapping("/fetch-models")
     @RequirePermission(RequirePermission.SUPER)
     public ApiResponse<List<String>> fetchModels(@RequestBody FetchModelsRequest req) {
@@ -56,7 +64,8 @@ public class ChannelController {
             throw com.v3agent.gateway.common.BizException.badRequest("接口地址不能为空");
         }
         return ApiResponse.ok(
-                channelService.fetchModels(req.baseUrl(), req.apiKey() == null ? "" : req.apiKey(), req.authType()),
+                channelService.fetchModels(req.baseUrl(), req.apiKey() == null ? "" : req.apiKey(),
+                        req.authType(), req.upstreamFormat()),
                 "获取模型列表成功");
     }
 

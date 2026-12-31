@@ -5,7 +5,6 @@ import {
   Get,
   HttpException,
   HttpStatus,
-  Logger,
   Param,
   Patch,
   Post,
@@ -16,6 +15,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import type { Request, Response as ExpressResponse } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { UpstreamClient } from '../common/upstream-client';
 
 /**
  * 会话持久化代理:前端 -> NestJS -> ai-service(FastAPI)。
@@ -25,9 +25,10 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 @Controller('v1/conversations')
 @UseGuards(JwtAuthGuard)
 export class ConversationsController {
-  private readonly logger = new Logger(ConversationsController.name);
-
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly upstream: UpstreamClient,
+  ) {}
 
   private baseUrl(): string {
     return (
@@ -52,31 +53,18 @@ export class ConversationsController {
       );
     }
 
-    let upstream: Response;
-    try {
-      upstream = await fetch(`${this.baseUrl()}${path}`, {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Service-Key': serviceKey,
-          'X-User-Id': userId,
-        },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-    } catch (error) {
-      const reason =
-        (error as { cause?: { code?: string } })?.cause?.code ??
-        (error as Error).message;
-      this.logger.error(`AI 服务连接失败 ${path}: ${reason}`);
-      throw new HttpException(
-        {
-          error: {
-            message: `AI 服务连接失败: ${reason}(请确认 FastAPI 服务已启动)`,
-          },
-        },
-        HttpStatus.BAD_GATEWAY,
-      );
-    }
+    const upstream = await this.upstream.fetch(`${this.baseUrl()}${path}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Service-Key': serviceKey,
+        'X-User-Id': userId,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      request: req,
+      timeoutMs: 60_000,
+      label: 'AI 会话服务',
+    });
 
     res.status(upstream.status);
     res.setHeader(

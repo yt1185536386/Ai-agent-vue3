@@ -1,6 +1,7 @@
-import { Logger } from '@nestjs/common';
+import { HttpException, Logger } from '@nestjs/common';
 import type { Request, Response as ExpressResponse } from 'express';
 import { pipeSseWithFallback } from '../common/sse-forward.util';
+import { UpstreamClient } from '../common/upstream-client';
 
 export interface ProxyForwardOptions {
   /** 上游服务基地址(如 http://localhost:26015) */
@@ -9,6 +10,8 @@ export interface ProxyForwardOptions {
   unreachableLabel: string;
   /** 额外注入的内部头(如 X-Service-Key / X-User-Id),优先级高于透传头 */
   extraHeaders?: Record<string, string>;
+  /** 统一上游客户端(超时/断连取消/错误转换) */
+  client: UpstreamClient;
 }
 
 /**
@@ -43,19 +46,27 @@ export async function proxyForward(
 
   let upstream: globalThis.Response;
   try {
-    upstream = await fetch(url, {
+    upstream = await options.client.fetch(url, {
       method,
       headers,
       ...(hasBody ? { body: JSON.stringify(req.body ?? {}) } : {}),
+      request: req,
+      label: options.unreachableLabel.replace(/连接失败$/, ''),
     });
   } catch (error) {
-    const reason =
-      (error as { cause?: { code?: string } })?.cause?.code ??
-      (error as Error).message;
-    logger.error(`${options.unreachableLabel} ${url}: ${reason}`);
-    res
-      .status(502)
-      .json({ code: 502, message: `${options.unreachableLabel}: ${reason}`, data: null });
+    const status =
+      error instanceof HttpException ? error.getStatus() : 502;
+    const body =
+      error instanceof HttpException ? error.getResponse() : null;
+    const message =
+      (typeof body === 'object' && body && 'error' in body
+        ? (body as { error?: { message?: string } }).error?.message
+        : undefined) ??
+      (error as Error)?.message ??
+      options.unreachableLabel;
+    logger.error(`${options.unreachableLabel} ${url}: ${message}`);
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
+    res.status(status).json({ code: status, message, data: null });
     return;
   }
 

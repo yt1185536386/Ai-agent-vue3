@@ -3,15 +3,16 @@ package com.v3agent.gateway.repo;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.v3agent.gateway.adapter.ProviderAdapter;
+import com.v3agent.gateway.adapter.ProviderAdapterRegistry;
+import com.v3agent.gateway.client.UpstreamClient;
 import com.v3agent.gateway.common.BizException;
 import com.v3agent.gateway.crypto.ApiKeyEncryptionService;
+import com.v3agent.gateway.routing.ModelEndpoint;
 import lombok.RequiredArgsConstructor;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.client.RestClient;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -24,6 +25,8 @@ public class ChannelService {
 
     private final ChannelRepository channelRepository;
     private final ApiKeyEncryptionService encryptionService;
+    private final ProviderAdapterRegistry adapterRegistry;
+    private final UpstreamClient upstreamClient;
 
     public List<ChannelEntity> listAll() {
         return channelRepository.findAll().stream()
@@ -116,6 +119,8 @@ public class ChannelService {
         copy.setSupportsTools(c.getSupportsTools());
         copy.setPriority(c.getPriority());
         copy.setStatus(c.getStatus());
+        copy.setPriceInputPerMillion(c.getPriceInputPerMillion());
+        copy.setPriceOutputPerMillion(c.getPriceOutputPerMillion());
         copy.setRemark(c.getRemark());
         copy.setCreatedAt(c.getCreatedAt());
         copy.setUpdatedAt(c.getUpdatedAt());
@@ -126,8 +131,11 @@ public class ChannelService {
         c.setName(req.name());
         c.setChannelKey(req.channelKey() == null || req.channelKey().isBlank() ? null : req.channelKey().trim());
         c.setProvider(req.provider());
-        c.setUpstreamFormat(req.upstreamFormat() == null || req.upstreamFormat().isBlank()
-                ? "openai" : req.upstreamFormat().trim());
+        String upstreamFormat = req.upstreamFormat() == null || req.upstreamFormat().isBlank()
+                ? "openai" : req.upstreamFormat().trim();
+        // 保存时即校验协议,避免配置错误直到真实调用才暴露。
+        adapterRegistry.require(upstreamFormat);
+        c.setUpstreamFormat(upstreamFormat);
         c.setAuthType(req.authType() == null || req.authType().isBlank()
                 ? ChannelAuth.BEARER : req.authType().trim());
         c.setBaseUrl(req.baseUrl().replaceAll("/+$", ""));
@@ -138,6 +146,13 @@ public class ChannelService {
         c.setSupportsTools(Boolean.TRUE.equals(req.supportsTools()));
         c.setPriority(req.priority() == null ? 10 : req.priority());
         c.setStatus(req.status() == null ? 1 : req.status());
+        // 计费单价(元/百万 token):不传保持原值(编辑场景)或 0(新建)
+        if (req.priceInputPerMillion() != null) {
+            c.setPriceInputPerMillion(req.priceInputPerMillion());
+        }
+        if (req.priceOutputPerMillion() != null) {
+            c.setPriceOutputPerMillion(req.priceOutputPerMillion());
+        }
         c.setRemark(req.remark());
     }
 
@@ -150,23 +165,23 @@ public class ChannelService {
     }
 
     /**
-     * 真实调用上游 GET {baseUrl}/models 拉取模型列表(OpenAI 兼容格式)。
-     * 按给定认证字段附 API Key;上游非 2xx / 返回格式不符时抛出带原因的业务异常。
+     * 通过当前协议的适配器获取模型列表,返回值统一为 OpenAI data[].id 结构。
+     * 实例层复用正式调用的认证与连接逻辑,避免管理端另写一套厂商请求。
      */
-    public List<String> fetchModels(String baseUrl, String apiKey, String authType) {
+    public List<String> fetchModels(String baseUrl, String apiKey, String authType, String upstreamFormat) {
         ChannelEntity probe = new ChannelEntity();
         probe.setBaseUrl(baseUrl.replaceAll("/+$", ""));
         probe.setApiKey(apiKey);
         probe.setAuthType(authType);
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(Duration.ofSeconds(8));
-        factory.setReadTimeout(Duration.ofSeconds(15));
-        RestClient client = RestClient.builder().requestFactory(factory).build();
+        probe.setUpstreamFormat(upstreamFormat == null || upstreamFormat.isBlank() ? "openai" : upstreamFormat);
+        ProviderAdapter adapter = adapterRegistry.require(probe);
+        ModelEndpoint endpoint = new ModelEndpoint(probe, null);
         JsonNode resp;
         try {
-            resp = ChannelAuth.apply(client.get().uri(ChannelAuth.authUri(probe.getBaseUrl() + "/models", probe)), probe)
-                    .retrieve()
-                    .body(JsonNode.class);
+            JsonNode upstreamResponse = upstreamClient.execute(endpoint, adapter.modelsRequest(endpoint));
+            resp = adapter.modelsResponse(endpoint, upstreamResponse);
+        } catch (BizException e) {
+            throw e;
         } catch (Exception e) {
             throw BizException.badRequest("调用上游模型列表失败: " + e.getMessage());
         }
@@ -180,7 +195,7 @@ public class ChannelService {
             }
         }
         if (models.isEmpty()) {
-            throw BizException.badRequest("上游未返回 OpenAI 兼容的模型列表(data[].id)");
+            throw BizException.badRequest("上游未返回可识别的模型列表(适配后应为 data[].id)");
         }
         return models;
     }

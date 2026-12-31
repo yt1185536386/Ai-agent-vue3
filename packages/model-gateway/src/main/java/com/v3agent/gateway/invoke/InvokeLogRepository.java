@@ -92,4 +92,33 @@ public interface InvokeLogRepository extends JpaRepository<InvokeLogEntity, Stri
         long getCalls();
         long getTokens();
     }
+
+    // ---------- 计费:cost 为调用时按渠道单价计算的快照(调价不影响历史) ----------
+
+    interface CostRow {
+        String getGroupKey();
+        long getCalls();
+        long getTokens();
+        java.math.BigDecimal getCost();
+    }
+
+    /** 按用户聚合成本 */
+    @Query("select l.username as groupKey, count(l) as calls, sum(l.totalTokens) as tokens, " +
+            "sum(l.cost) as cost from InvokeLogEntity l " +
+            "where l.createdAt between :start and :end group by l.username order by cost desc")
+    List<CostRow> costByUser(@Param("start") LocalDateTime start,
+                             @Param("end") LocalDateTime end);
+
+    /** 按模型聚合成本 */
+    @Query("select l.model as groupKey, count(l) as calls, sum(l.totalTokens) as tokens, " +
+            "sum(l.cost) as cost from InvokeLogEntity l " +
+            "where l.createdAt between :start and :end group by l.model order by cost desc")
+    List<CostRow> costByModel(@Param("start") LocalDateTime start,
+                              @Param("end") LocalDateTime end);
+
+    /** 窗口总成本 */
+    @Query("select coalesce(sum(l.cost), 0) from InvokeLogEntity l " +
+            "where l.createdAt between :start and :end")
+    java.math.BigDecimal totalCost(@Param("start") LocalDateTime start,
+                                   @Param("end") LocalDateTime end);
 }

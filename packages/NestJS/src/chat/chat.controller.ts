@@ -128,6 +128,7 @@ export class ChatController {
         user.username,
         // 全链路请求 ID:透传给 ai-service(由其转发至 model-gateway 落计量日志)
         (req as Request & { requestId?: string }).requestId,
+        req,
       );
     } catch (error) {
       // 响应头返回前的失败(连接拒绝/上游 4xx 5xx):

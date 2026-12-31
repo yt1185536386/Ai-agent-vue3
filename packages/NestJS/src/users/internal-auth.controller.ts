@@ -7,16 +7,9 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { timingSafeEqual } from 'crypto';
 import { Public } from '../auth/public.decorator';
+import { matchInternalService } from '../auth/internal-keys';
 import { UsersService } from './users.service';
-
-/** 常量时间字符串比较,避免逐字符比较的时序侧信道 */
-function safeEqual(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
-}
 
 /**
  * 内部鉴权上下文接口(服务间调用,不面向浏览器):
@@ -41,8 +34,9 @@ export class InternalAuthController {
     @Headers('x-service-key') serviceKey: string,
     @Query('userId') userId: string,
   ) {
-    const configured = this.config.get<string>('NESTJS_SERVICE_KEY');
-    if (!configured || !serviceKey || !safeEqual(serviceKey, configured)) {
+    // 分级密钥:INTERNAL_SERVICE_KEYS 映射命中任意服务即放行
+    // (未配置时回退 NESTJS_SERVICE_KEY 单密钥,见 internal-keys.ts)
+    if (!matchInternalService(serviceKey, this.config)) {
       throw new UnauthorizedException('Invalid service key');
     }
     if (!userId) {

@@ -1,5 +1,6 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { UpstreamClient } from '../common/upstream-client';
 
 /**
  * 网关鉴权快照缓存失效通知(推模式):
@@ -12,9 +13,10 @@ import { ConfigService } from '@nestjs/config';
  */
 @Injectable()
 export class GatewayEvictService {
-  private readonly logger = new Logger(GatewayEvictService.name);
-
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly upstream: UpstreamClient,
+  ) {}
 
   /** 通知网关清除鉴权快照缓存;userId 为空表示全量失效 */
   notifyEvict(userId?: string): void {
@@ -26,19 +28,18 @@ export class GatewayEvictService {
       return;
     }
     const body = userId ? { userId } : { all: true };
-    // 全局 fetch + 2s 超时;不 await,失败只记日志
-    fetch(`${baseUrl.replace(/\/+$/, '')}/internal/auth/evict`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Service-Key': serviceKey,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(2000),
-    }).catch((error: unknown) => {
-      this.logger.warn(
-        `推送网关鉴权缓存失效失败(${userId ?? 'all'}),将由网关 TTL 兜底: ${String(error)}`,
-      );
-    });
+    // fire-and-forget:不 await,失败由 UpstreamClient 记录,网关侧 TTL 兜底
+    void this.upstream
+      .fetch(`${baseUrl.replace(/\/+$/, '')}/internal/auth/evict`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Service-Key': serviceKey,
+        },
+        body: JSON.stringify(body),
+        timeoutMs: 2_000,
+        label: '模型网关鉴权缓存失效',
+      })
+      .catch(() => undefined);
   }
 }

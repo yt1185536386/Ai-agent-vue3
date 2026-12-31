@@ -15,6 +15,9 @@ require_perm(code):   管理台(ServerManegeUI)→ /v1/pe /v1/cx 的鉴权(方�
 import os
 import time
 
+import hmac
+import json
+
 import httpx
 import jwt
 from fastapi import Header, HTTPException
@@ -23,21 +26,48 @@ from fastapi import Header, HTTPException
 _CTX_TTL_SECONDS = 30.0
 _ctx_cache: dict[str, tuple[float, dict]] = {}
 
+# 分级密钥映射缓存:AI_SERVICE_ACCEPT_KEYS={"nestjs":"K1",...}(env 改动需重启)
+_accept_keys_cache: dict[str, str] | None = None
+
+
+def _accept_keys() -> dict[str, str]:
+    """解析分级服务密钥映射(服务密钥分级:每个调用方持独立密钥,
+    泄露一把只暴露该服务的调用面;未配置时回退 NESTJS_SERVICE_KEY 单密钥)"""
+    global _accept_keys_cache
+    if _accept_keys_cache is None:
+        raw = os.getenv("AI_SERVICE_ACCEPT_KEYS", "").strip()
+        try:
+            data = json.loads(raw) if raw else {}
+            _accept_keys_cache = {
+                str(k): str(v) for k, v in data.items() if isinstance(v, str) and v
+            } if isinstance(data, dict) else {}
+        except Exception:
+            _accept_keys_cache = {}
+    return _accept_keys_cache
+
 
 def _service_key() -> str | None:
     # 延迟读取:main.py 在 import 后才 load_dotenv
     return os.getenv("NESTJS_SERVICE_KEY")
 
 
+def _key_matches(presented: str) -> bool:
+    """常量时间比较:先比分级映射,再比旧单密钥"""
+    for k in _accept_keys().values():
+        if hmac.compare_digest(k, presented):
+            return True
+    legacy = _service_key()
+    return bool(legacy) and hmac.compare_digest(legacy, presented)
+
+
 async def require_service_key(
     x_service_key: str = Header(default=""),
     x_user_id: str | None = Header(default=None),
 ) -> str:
-    """校验 NestJS 传来的内部服务密钥,并确保 user_id 非空"""
-    key = _service_key()
-    if not key:
+    """校验内部调用方服务密钥(分级映射或旧单密钥),并确保 user_id 非空"""
+    if not _accept_keys() and not _service_key():
         raise HTTPException(500, "AI 服务未配置 NESTJS_SERVICE_KEY")
-    if x_service_key != key:
+    if not x_service_key or not _key_matches(x_service_key):
         raise HTTPException(401, "Invalid service key")
     if not x_user_id:
         raise HTTPException(400, "Missing X-User-Id")

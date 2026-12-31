@@ -159,6 +159,28 @@
             </svg>
             思考
           </button>
+          <!-- 联网搜索:显式开启(默认关闭);仅支持搜索的来源(如百炼)生效 -->
+          <button
+            :class="['chip', { active: searchEnabled }]"
+            :title="searchEnabled ? '关闭联网搜索' : '开启联网搜索(需来源支持,会增加 token 消耗)'"
+            @click="toggleSearch"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="15"
+              height="15"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <path d="M2 12h20" />
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+            </svg>
+            联网
+          </button>
           <!-- 智能路由:auto 由服务端自动选链;normal/agent 为用户强制指定 -->
           <div class="route-wrap">
             <button
@@ -316,6 +338,8 @@ const {
   modelCaps,
   thinkingEnabled,
   toggleThinking,
+  searchEnabled,
+  toggleSearch,
   routeMode,
   setRouteMode,
   routeMenuOpen,

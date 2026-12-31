@@ -37,8 +37,7 @@ public class ChannelEntity {
     @Column(nullable = false, length = 40)
     private String provider = "openai";
 
-    /** 上游接口格式: openai(OpenAI 兼容)/ azure / anthropic / gemini / ollama / other;
-     * 决定请求路径与认证方式的默认值,当前转发均为 OpenAI 兼容协议 */
+    /** 上游接口格式:由 ProviderAdapterRegistry 选择协议适配器;当前内置 openai(OpenAI 兼容) */
     @Column(nullable = false, length = 40)
     private String upstreamFormat = "openai";
 
@@ -74,6 +73,14 @@ public class ChannelEntity {
     /** 状态: 1 启用 / 0 禁用 */
     @Column(nullable = false)
     private Integer status = 1;
+
+    /** 计费单价(元/百万输入 token);0 = 不计费。管理端在渠道维护中配置 */
+    @Column(nullable = false, precision = 12, scale = 4)
+    private java.math.BigDecimal priceInputPerMillion = java.math.BigDecimal.ZERO;
+
+    /** 计费单价(元/百万输出 token,通常高于输入) */
+    @Column(nullable = false, precision = 12, scale = 4)
+    private java.math.BigDecimal priceOutputPerMillion = java.math.BigDecimal.ZERO;
 
     @Column(length = 500)
     private String remark;

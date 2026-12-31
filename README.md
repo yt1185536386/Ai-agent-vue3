@@ -133,10 +133,8 @@ npm install && npm run dev        # http://localhost:26013
 
 ## 架构文档
 
-- [双网关架构设计文档.md](./双网关架构设计文档.md) — NestJS/Java 网关职责、鉴权链路、安全基线
-- [前端架构设计文档.md](./前端架构设计文档.md) — 两个前端的构建与分包设计
-- [ai-service架构拆解报告.md](./ai-service架构拆解报告.md) — Agent 运行时/工具系统/Prompt 与 Context 工程
-- 各包内另有细化文档:`packages/ai-service/app/README.md`(模块学习地图)、`packages/rag-service/README.md`
+- [项目架构说明.md](./相关文档集合/项目架构说明.md) — 当前服务拓扑、调用链、数据归属与安全边界
+- 各包内另有细化文档：`packages/ai-service/app/README.md`(模块学习地图)、`packages/rag-service/README.md`
 
 ## 已知约定与注意事项
 

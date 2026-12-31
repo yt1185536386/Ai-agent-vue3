@@ -2,7 +2,9 @@ import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import type { Request } from 'express';
 import { ModelsService, ProviderConfig } from '../models/models.service';
+import { UpstreamClient } from '../common/upstream-client';
 import { UserChatSetting } from './user-chat-setting.entity';
 
 /** 列表中过滤掉的非对话模型(按名称匹配) */
@@ -36,6 +38,7 @@ export class ChatService {
   constructor(
     private readonly config: ConfigService,
     private readonly modelsService: ModelsService,
+    private readonly upstream: UpstreamClient,
     @InjectRepository(UserChatSetting)
     private readonly settingsRepo: Repository<UserChatSetting>,
   ) {
@@ -210,30 +213,21 @@ export class ChatService {
         HttpStatus.SERVICE_UNAVAILABLE,
       );
     }
-    let upstream: Response;
-    try {
-      // 模型出口统一走 Java model-gateway 时:/models 经 X-Service-Key 内部鉴权、
-      // X-Channel-Key 指定渠道透传上游;对非网关来源这两个头无害(被忽略)
-      const serviceKey = this.config.get<string>('NESTJS_SERVICE_KEY');
-      upstream = await fetch(`${provider.baseUrl}/models`, {
-        headers: {
-          ...(provider.apiKey
-            ? { Authorization: `Bearer ${provider.apiKey}` }
-            : {}),
-          ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}),
-          'X-Channel-Key': provider.key,
-        },
-      });
-    } catch (error) {
-      const reason = this.describeNetworkError(error);
-      this.logger.error(
-        `模型服务连接失败 [${provider.name}] ${provider.baseUrl}/models: ${reason}`,
-      );
-      this.throwOpenAIError(
-        `模型服务连接失败 [${provider.name}]: ${reason}(${provider.baseUrl}/models)`,
-        HttpStatus.BAD_GATEWAY,
-      );
-    }
+    // 模型出口统一走 Java model-gateway 时:/models 经 X-Service-Key 内部鉴权、
+    // X-Channel-Key 指定渠道透传上游;对非网关来源这两个头无害(被忽略)
+    const serviceKey = this.config.get<string>('NESTJS_SERVICE_KEY');
+    const upstream = await this.upstream.fetch(`${provider.baseUrl}/models`, {
+      headers: {
+        ...(provider.apiKey
+          ? { Authorization: `Bearer ${provider.apiKey}` }
+          : {}),
+        ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}),
+        'X-Channel-Key': provider.key,
+      },
+      timeoutMs:
+        Number(this.config.get<string>('UPSTREAM_MODELS_TIMEOUT_MS')) || 15_000,
+      label: `模型服务[${provider.name}]`,
+    });
 
     if (!upstream.ok) {
       const detail = await upstream.text();
@@ -254,20 +248,6 @@ export class ChatService {
       );
     }
     return data;
-  }
-
-
-  /**
-   * 从 fetch 抛出的网络层错误中提取可读原因。
-   * Node fetch 会把底层错误放在 cause 上(如 ECONNREFUSED / ETIMEDOUT / ENOTFOUND)。
-   */
-  private describeNetworkError(error: unknown): string {
-    const err = error as { message?: string; cause?: { code?: string; message?: string } };
-    const cause = err?.cause;
-    if (cause?.code) {
-      return `${cause.code}${cause.message ? `(${cause.message})` : ''}`;
-    }
-    return err?.message || String(error);
   }
 
   /**
@@ -306,6 +286,7 @@ export class ChatService {
     userId: string,
     username = '',
     requestId = '',
+    request?: Request,
   ): Promise<Response> {
     const provider = await this.getUserProvider(userId);
     if (!provider) {
@@ -329,7 +310,6 @@ export class ChatService {
       );
     }
 
-    let upstream: Response;
     const requestBody = { ...body, model: userModel };
     const forwardHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -343,21 +323,16 @@ export class ChatService {
       ...(requestId ? { 'X-Request-Id': requestId } : {}),
     };
 
-    try {
-      upstream = await fetch(target, {
-        method: 'POST',
-        headers: forwardHeaders,
-        body: JSON.stringify(requestBody),
-      });
-    } catch (error) {
-      // 网络层失败:AI 服务层未启动 / 端口不通 / DNS 解析失败等
-      const reason = this.describeNetworkError(error);
-      this.logger.error(`AI 服务连接失败 ${target}: ${reason}`);
-      this.throwOpenAIError(
-        `AI 服务连接失败: ${reason}(${target},请确认 FastAPI 服务已启动)`,
-        HttpStatus.BAD_GATEWAY,
-      );
-    }
+    // 网络层失败由 UpstreamClient 统一转换为 502/504,并支持客户端断连取消
+    const upstream = await this.upstream.fetch(target, {
+      method: 'POST',
+      headers: forwardHeaders,
+      body: JSON.stringify(requestBody),
+      request,
+      timeoutMs:
+        Number(this.config.get<string>('UPSTREAM_CHAT_TIMEOUT_MS')) || 300_000,
+      label: 'AI 服务',
+    });
 
     if (!upstream.ok) {
       let detail: string;
@@ -425,32 +400,25 @@ export class ChatService {
       );
     }
 
-    let upstream: Response;
-    try {
-      upstream = await fetch(target, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Provider': provider.key,
-          'X-Service-Key': serviceKey,
-          'X-User-Id': userId,
-          ...(requestId ? { 'X-Request-Id': requestId } : {}),
-        },
-        body: JSON.stringify({
-          message: body?.message ?? '',
-          ...(body?.provider ? { provider: body.provider } : {}),
-          model: body?.model || userModel,
-          ...(body?.route_mode ? { route_mode: body.route_mode } : {}),
-        }),
-      });
-    } catch (error) {
-      const reason = this.describeNetworkError(error);
-      this.logger.error(`路由调试连接失败 ${target}: ${reason}`);
-      this.throwOpenAIError(
-        `AI 服务连接失败: ${reason}(${target},请确认 FastAPI 服务已启动)`,
-        HttpStatus.BAD_GATEWAY,
-      );
-    }
+    const upstream = await this.upstream.fetch(target, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Provider': provider.key,
+        'X-Service-Key': serviceKey,
+        'X-User-Id': userId,
+        ...(requestId ? { 'X-Request-Id': requestId } : {}),
+      },
+      body: JSON.stringify({
+        message: body?.message ?? '',
+        ...(body?.provider ? { provider: body.provider } : {}),
+        model: body?.model || userModel,
+        ...(body?.route_mode ? { route_mode: body.route_mode } : {}),
+      }),
+      timeoutMs:
+        Number(this.config.get<string>('UPSTREAM_ROUTE_TIMEOUT_MS')) || 120_000,
+      label: 'AI 路由服务',
+    });
     const text = await upstream.text();
     if (!upstream.ok) {
       this.logger.error(`路由调试调用失败 ${upstream.status}: ${text}`);

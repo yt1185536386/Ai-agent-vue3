@@ -1,4 +1,4 @@
-import { getToken } from "../view/AgentMode/auth";
+import { getToken, tryRefreshToken } from "../view/AgentMode/auth";
 import { extractErrorMessage, handleUnauthorized } from "./utils";
 
 export interface SSEEvent {
@@ -50,25 +50,47 @@ export function parseSSE(raw: string): SSEEvent[] {
 export async function fetchSSE(options: FetchSSEOptions): Promise<void> {
   const { url, body, signal, onEvent, onError } = options;
 
-  const headers: Record<string, string> = {
-    Accept: "text/event-stream",
-    "Content-Type": "application/json",
-  };
-  const token = getToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-
-  let res: Response;
-  try {
-    res = await fetch(url, {
+  const doFetch = (): Promise<Response> => {
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream",
+      "Content-Type": "application/json",
+    };
+    const token = getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(url, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
       signal,
     });
+  };
+
+  const fetchOrThrow = async (): Promise<Response> => {
+    try {
+      return await doFetch();
+    } catch (err) {
+      if ((err as Error).name === "AbortError") throw err;
+      onError?.(extractErrorMessage(err));
+      throw err;
+    }
+  };
+
+  let res: Response;
+  try {
+    res = await fetchOrThrow();
   } catch (err) {
     if ((err as Error).name === "AbortError") return;
-    onError?.(extractErrorMessage(err));
     throw err;
+  }
+
+  // access token 过期(12h 短有效):refresh 换新后重放一次,仍 401 才视为登录失效
+  if (res.status === 401 && (await tryRefreshToken())) {
+    try {
+      res = await fetchOrThrow();
+    } catch (err) {
+      if ((err as Error).name === "AbortError") return;
+      throw err;
+    }
   }
 
   if (!res.ok) {

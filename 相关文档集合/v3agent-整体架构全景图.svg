@@ -1,0 +1,628 @@
+<svg viewBox="0 0 2800 4900" width="100%" role="img" xmlns="http://www.w3.org/2000/svg">
+  <title>v3agent 整体架构全景图：模块边界、基础设施、安全与优化路线</title>
+  <desc>以当前代码为准，从浏览器、前端资源、NestJS、ai-service、rag-service、model-gateway 到 MySQL、PostgreSQL、Redis、文件系统和外部服务逐层展开；底部给出资源、安全、模块治理缺口与目标部署建议。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="#475569" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="#2563EB" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif; }
+      .main-title { font-size: 34px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-size: 18px; fill: #475569; }
+      .layer-title { font-size: 25px; font-weight: 700; fill: #0F172A; }
+      .layer-sub { font-size: 16px; fill: #64748B; }
+      .box-title { font-size: 20px; font-weight: 700; fill: #1E293B; }
+      .box-sub { font-size: 16px; font-weight: 600; fill: #475569; }
+      .body { font-size: 16px; fill: #334155; }
+      .small { font-size: 14px; fill: #64748B; }
+      .tiny { font-size: 13px; fill: #64748B; }
+      .white { fill: #FFFFFF; }
+      .p0 { font-size: 16px; font-weight: 700; fill: #B91C1C; }
+      .p1 { font-size: 16px; font-weight: 700; fill: #A16207; }
+      .p2 { font-size: 16px; font-weight: 700; fill: #1D4ED8; }
+      .band { stroke-width: 1.2; }
+      .box { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.2; }
+      .recommend { fill: #FFFFFF; stroke: #7C3AED; stroke-width: 1.5; stroke-dasharray: 9 6; }
+      .flow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .flow-blue { fill: none; stroke: #2563EB; stroke-width: 2.2; marker-end: url(#arrow-blue); }
+      .flow-dash { fill: none; stroke: #64748B; stroke-width: 1.8; stroke-dasharray: 7 5; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect width="2800" height="4900" fill="#F8FAFC"/>
+
+  <!-- 标题与图例 -->
+  <text x="50" y="58" class="main-title">v3agent 整体架构全景图</text>
+  <text x="50" y="94" class="subtitle">当前实现基线：2026-11-02 · 从浏览器资源到服务、数据、外部依赖，再到资源/安全/模块治理与演进建议</text>
+  <rect x="50" y="118" width="24" height="16" rx="3" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="86" y="132" class="small">实线框：当前已存在</text>
+  <rect x="300" y="118" width="24" height="16" rx="3" fill="#FFFFFF" stroke="#7C3AED" stroke-dasharray="5 3"/>
+  <text x="336" y="132" class="small">紫色虚线：目标建议，非当前能力</text>
+  <line x1="670" y1="126" x2="730" y2="126" class="flow-blue"/>
+  <text x="746" y="132" class="small">主请求/模型调用</text>
+  <line x1="960" y1="126" x2="1020" y2="126" class="flow-dash"/>
+  <text x="1036" y="132" class="small">数据、鉴权、观测或可选依赖</text>
+  <text x="2735" y="132" text-anchor="end" class="small">建议在浏览器中打开并缩放查看</text>
+
+  <!-- L1 浏览器与前端资源 -->
+  <g transform="translate(40,160)">
+    <rect width="2720" height="530" rx="18" fill="#EFF6FF" stroke="#93C5FD" class="band"/>
+    <text x="24" y="38" class="layer-title">L1 · 浏览器与前端资源层</text>
+    <text x="24" y="64" class="layer-sub">边界：浏览器是不可信环境，只持有用户令牌和公开静态资源；不持有 service key、渠道 key、数据库凭据或外部工具 key</text>
+
+    <g transform="translate(24,86)">
+      <rect width="820" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">业务对话端 · my-vue-app-ts :26012</text>
+      <text x="22" y="64" class="box-sub">Vue 3 + Vite · 当前路由仅 Agent / Login</text>
+      <text x="22" y="96" class="body">
+        <tspan x="22" dy="0">静态资源：HTML / JS / CSS / Markdown 与代码高亮资源</tspan>
+        <tspan x="22" dy="26">交互编排：AgentMode/context.ts 共享页面状态</tspan>
+        <tspan x="22" dy="26">Composables：useChat / useConversations / useModels</tspan>
+        <tspan x="22" dy="26">能力扩展：附件、语音、Markdown、消息导航、输入区状态</tspan>
+        <tspan x="22" dy="26">Components：消息、侧栏、Composer、ApprovalCard、LimitDialog</tspan>
+        <tspan x="22" dy="26">HTTP：Axios 携带 JWT；401 单 flight refresh 后重放一次</tspan>
+        <tspan x="22" dy="26">SSE：route / reasoning / tool / token / approval / done / error</tspan>
+        <tspan x="22" dy="26">聊天契约：只发本轮新消息；auto / normal / agent</tspan>
+        <tspan x="22" dy="26">会话与消息权威在服务端，不由 localStorage 决定</tspan>
+        <tspan x="22" dy="26">构建边界：路由懒加载与组件拆分；静态部署可独立扩展</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(884,86)">
+      <rect width="820" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">管理端 · ServerManegeUI :26013</text>
+      <text x="22" y="64" class="box-sub">Vue 3 + Element Plus · 多管理域共享一个入口</text>
+      <text x="22" y="96" class="body">
+        <tspan x="22" dy="0">组织权限：Users / Departments / Permissions</tspan>
+        <tspan x="22" dy="26">模型治理：Channels / Policies / Logs / Alerts / Dashboard</tspan>
+        <tspan x="22" dy="26">AI 治理：Prompt / Context / RouteDebug / Invoke 调试</tspan>
+        <tspan x="22" dy="26">Router + auth store：按超管与有效权限码控制菜单和路由</tspan>
+        <tspan x="22" dy="26">HTTP：JWT、401 刷新、统一错误处理</tspan>
+        <tspan x="22" dy="26">/nestjs/** → NestJS 自身组织与认证接口</tspan>
+        <tspan x="22" dy="26">/api/** → NestJS → model-gateway 管理接口</tspan>
+        <tspan x="22" dy="26">/v1/pe/**、/v1/cx/** → NestJS → ai-service</tspan>
+        <tspan x="22" dy="26">权限不是仅靠隐藏菜单：下游服务仍重新鉴权</tspan>
+        <tspan x="22" dy="26">边界：模型调试 /api/invoke/chat 不等于业务 Agent 对话</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(1744,86)">
+      <rect width="952" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">浏览器请求、静态托管与信任边界</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">① 浏览器请求静态资源：当前开发由 Vite 提供；生产建议 CDN/静态托管</tspan>
+        <tspan x="22" dy="27">② 页面初始化：加载本地会话令牌 → 拉模型/会话/权限 → 建立业务状态</tspan>
+        <tspan x="22" dy="27">③ API 请求：Authorization: Bearer access-token；可带 X-Request-Id</tspan>
+        <tspan x="22" dy="27">④ SSE：长连接、逐事件渲染；断连只终止客户端，不替代服务端成本控制</tspan>
+        <tspan x="22" dy="27">⑤ 附件/语音：先经 NestJS 文件或 ASR 接口，不直接访问存储与模型</tspan>
+        <tspan x="22" dy="27">开发代理：/api、/nestjs、/v1/pe、/v1/cx → NestJS :26011</tspan>
+        <tspan x="22" dy="27">生产边界：只公开统一入口；26010/26015/26016 与数据库不应暴露公网</tspan>
+        <tspan x="22" dy="27">浏览器不可信：隐藏按钮、篡改 model/userId/service-key 头都不能成为授权依据</tspan>
+        <tspan x="22" dy="27">XSS/令牌保护：依赖安全静态内容、输入渲染控制、CORS 与令牌生命周期共同治理</tspan>
+      </text>
+    </g>
+  </g>
+
+  <path d="M1400 690 L1400 722" class="flow-blue"/>
+  <text x="1420" y="713" class="small">HTTP / SSE · JWT · X-Request-Id</text>
+
+  <!-- L2 NestJS -->
+  <g transform="translate(40,730)">
+    <rect width="2720" height="480" rx="18" fill="#F0FDFA" stroke="#5EEAD4" class="band"/>
+    <text x="24" y="38" class="layer-title">L2 · NestJS BFF / 统一后端入口 :26011</text>
+    <text x="24" y="64" class="layer-sub">边界：唯一用户、组织、权限和业务规则权威；负责可信身份转换与协议代理，不代替 ai-service 做 Prompt，不代替模型网关做渠道治理</text>
+
+    <g transform="translate(24,86)">
+      <rect width="560" height="348" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">请求处理管线</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">1. Request ID middleware</tspan>
+        <tspan x="22" dy="26">   沿用/UUID → 截断 64 → 响应头</tspan>
+        <tspan x="22" dy="26">2. CORS 与全局应用配置</tspan>
+        <tspan x="22" dy="26">3. JwtAuthGuard</tspan>
+        <tspan x="22" dy="26">   Public / 内部服务身份 / 用户 JWT</tspan>
+        <tspan x="22" dy="26">4. PermissionGuard</tspan>
+        <tspan x="22" dy="26">   auth / super / 细粒度权限码</tspan>
+        <tspan x="22" dy="26">5. Controller → Service → DB/下游</tspan>
+        <tspan x="22" dy="26">6. SSE pipe 或 JSON 响应</tspan>
+        <tspan x="22" dy="26">刷新令牌不能冒充访问令牌</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(624,86)">
+      <rect width="650" height="348" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">业务模块边界</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">auth：登录/注册/access + refresh/JWT 守卫</tspan>
+        <tspan x="22" dy="26">users：用户/部门/职级/职位/权限绑定/可见范围</tspan>
+        <tspan x="22" dy="26">权限规则：个人覆盖优先，无覆盖继承职级，超管全量</tspan>
+        <tspan x="22" dy="26">chat/models：对话、会话、当前模型与模型列表</tspan>
+        <tspan x="22" dy="26">files：聊天附件提取；不是 Java 知识库上传入口</tspan>
+        <tspan x="22" dy="26">asr：语音转发；audit：业务审计</tspan>
+        <tspan x="22" dy="26">internal/auth/context：向网关/AI 提供权限快照</tspan>
+        <tspan x="22" dy="26">internal/auth/evict：权限写后主动失效下游缓存</tspan>
+        <tspan x="22" dy="26">团队写操作最终在此重新授权并落审计</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(1314,86)">
+      <rect width="650" height="348" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">代理与可信身份转换</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">chat/conversations/documents/asr → ai-service</tspan>
+        <tspan x="22" dy="26">admin /api/** → model-gateway /api/**</tspan>
+        <tspan x="22" dy="26">admin /v1/pe、/v1/cx → ai-service</tspan>
+        <tspan x="22" dy="26">models → model-gateway /v1/models、/v1/channels</tspan>
+        <tspan x="22" dy="26">注入内部 service key + 已验证 X-User-Id</tspan>
+        <tspan x="22" dy="26">X-Username URL 编码；透传 Authorization/Request ID</tspan>
+        <tspan x="22" dy="26">以服务端保存的用户模型设置为准</tspan>
+        <tspan x="22" dy="26">SSE 直转，不做 Prompt 加工，不重复实现 Agent</tspan>
+        <tspan x="22" dy="26">下游仍鉴权：BFF 代理不是权限绕过点</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(2004,86)">
+      <rect width="692" height="348" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">本层资源与故障边界</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">MySQL ai_agent：组织权限/设置/审计/运行日志</tspan>
+        <tspan x="22" dy="26">Redis：登录防爆破共享状态；本地实现可降级</tspan>
+        <tspan x="22" dy="26">INTERNAL_SERVICE_KEYS：按调用方分级；旧单 key 兜底</tspan>
+        <tspan x="22" dy="26">权限快照：本层缓存 + 主动失效 + TTL 收敛</tspan>
+        <tspan x="22" dy="26">DB_SYNCHRONIZE：开发便利；生产必须 migration</tspan>
+        <tspan x="22" dy="26">附件解析与临时文件：受大小/文本/保留期约束</tspan>
+        <tspan x="22" dy="26">NestJS 不可用：管理权限快照与业务写入受影响</tspan>
+        <tspan x="22" dy="26">扩展原则：尽量无状态；本地缓存不能作权威数据</tspan>
+        <tspan x="22" dy="26">运行日志 log_nestjs 与业务 audit_logs 分开治理</tspan>
+      </text>
+    </g>
+  </g>
+
+  <path d="M950 1210 L950 1242" class="flow-blue"/>
+  <text x="970" y="1233" class="small">对话 / 会话 / 文档 / ASR / Prompt / Context</text>
+  <path d="M2050 1210 L2050 2640 L2180 2640 L2180 2662" class="flow-dash"/>
+  <text x="2070" y="1900" class="small">模型管理代理 / 权限快照</text>
+
+  <!-- L3 AI 与 RAG -->
+  <g transform="translate(40,1250)">
+    <rect width="2720" height="1130" rx="18" fill="#F0FDF4" stroke="#86EFAC" class="band"/>
+    <text x="24" y="38" class="layer-title">L3 · AI 编排与知识服务层</text>
+    <text x="24" y="64" class="layer-sub">边界：ai-service 管请求分链、Agent 状态与个人 RAG；rag-service 是独立知识库产品服务；二者不共用表，也不互相替代</text>
+
+    <g transform="translate(24,86)">
+      <rect width="560" height="438" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">ai-service 入口与智能路由 :26010</text>
+      <text x="22" y="68" class="box-sub">main.py + core/deps + providers + router</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">内部鉴权：service key + 非空 X-User-Id</tspan>
+        <tspan x="22" dy="25">管理面：JWT 验签 → NestJS 权限快照</tspan>
+        <tspan x="22" dy="25">provider：GET 网关 /v1/channels，15s 缓存</tspan>
+        <tspan x="22" dy="25">严格网关模式可禁止 env 直连兜底</tspan>
+        <tspan x="22" dy="25">预处理：时间、思考参数、上下文绑定</tspan>
+        <tspan x="22" dy="25">强制：resume / normal / agent / tools</tspan>
+        <tspan x="22" dy="25">L0：本地规则，零额外模型调用</tspan>
+        <tspan x="22" dy="25">L1：冲突信号小模型分类，失败降级 Agent</tspan>
+        <tspan x="22" dy="25">L2：Agent 内模型自决是否用工具</tspan>
+        <tspan x="22" dy="25">普通链：展示轨历史 + 纯模型调用</tspan>
+        <tspan x="22" dy="25">Agent 链：checkpoint + ReAct + 工具</tspan>
+        <tspan x="22" dy="25">route 元数据 → SSE / flags / invoke_logs</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(624,86)">
+      <rect width="690" height="438" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">Agent 运行框架 · app/agent/</text>
+      <text x="22" y="68" class="box-sub">assembly → loop → client → stream</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">START → agent ⇄ tools → END；主链无入口 guardrail</tspan>
+        <tspan x="22" dy="25">MessagesState reducer：节点只返回增量消息</tspan>
+        <tspan x="22" dy="25">bind_tools：schema 与 tool_calls 驱动条件边</tspan>
+        <tspan x="22" dy="25">ToolNode：执行工具并回灌 ToolMessage</tspan>
+        <tspan x="22" dy="25">ThinkingChatOpenAI：统一 reasoning_content</tspan>
+        <tspan x="22" dy="25">请求头：Channel-Key / User / Request-Id</tspan>
+        <tspan x="22" dy="25">系统提示调用时前置，不逐轮写 checkpoint</tspan>
+        <tspan x="22" dy="25">历史 token 预算：只裁发送副本，不删图状态</tspan>
+        <tspan x="22" dy="25">悬空 tool_call 修复 + recursion_limit</tspan>
+        <tspan x="22" dy="25">astream_events → 自定义 SSE</tspan>
+        <tspan x="22" dy="25">observability 裸钩子启动时注入</tspan>
+        <tspan x="22" dy="25">断连停止生成；网关另有流尾宽限与成本结算</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(1354,86)">
+      <rect width="650" height="438" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">工具与副作用边界 · app/tools + mcpext</text>
+      <text x="22" y="68" class="box-sub">内部 function-calling 与第三方 MCP 内外分治</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">base：天气 / 计算器 / 时间 / 公交</tspan>
+        <tspan x="22" dy="25">rag：search_docs，按 user_id 检索个人文档</tspan>
+        <tspan x="22" dy="25">external_kb：内部 / 公共知识库统一 HTTP 契约</tspan>
+        <tspan x="22" dy="25">team：可见成员查询 + 职级/转岗 HITL 写工具</tspan>
+        <tspan x="22" dy="25">写操作：interrupt → 审批 → NestJS 再授权执行</tspan>
+        <tspan x="22" dy="25">MCP：tools/list、身份头、60s TTL、LRU、超时</tspan>
+        <tspan x="22" dy="25">单 Server fail-soft；内部工具重名优先</tspan>
+        <tspan x="22" dy="25">MCP 写工具 shim：本地审批后再远端执行</tspan>
+        <tspan x="22" dy="25">工具错误返回可读文本，不随意崩主图</tspan>
+        <tspan x="22" dy="25">外部知识库结果按条数与字符截断</tspan>
+        <tspan x="22" dy="25">第三方描述/结果仍是提示注入与出站信任边界</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(2044,86)">
+      <rect width="652" height="438" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">AI 文档、RAG 与专用模型入口</text>
+      <text x="22" y="68" class="box-sub">个人文档能力，不等于 Java rag-service</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">/v1/documents：上传、重建；/v1/rag/search：检索</tspan>
+        <tspan x="22" dy="25">提取：文本/PDF/DOCX；上传原文件存 UPLOAD_DIR</tspan>
+        <tspan x="22" dy="25">分块策略：contexteng strategy 热读</tspan>
+        <tspan x="22" dy="25">Embedding：经 model-gateway /v1/embeddings</tspan>
+        <tspan x="22" dy="25">PG ai_rag：document + chunk 同库事务</tspan>
+        <tspan x="22" dy="25">pgvector 余弦候选 + BM25 + RRF 融合</tspan>
+        <tspan x="22" dy="25">MySQL JSON 全表扫描仅迁移/回滚路径</tspan>
+        <tspan x="22" dy="25">上传限制：字节、文本字符、每用户文档数</tspan>
+        <tspan x="22" dy="25">/v1/asr/transcribe：Dashscope SDK 专用直连</tspan>
+        <tspan x="22" dy="25">ASR key：可从 channels 内部接口运行时获取</tspan>
+        <tspan x="22" dy="25">RAG rebuild 当前同步执行，大批量需后台化</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(24,564)">
+      <rect width="780" height="522" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">双轨持久化与 HITL · app/persistence</text>
+      <text x="22" y="70" class="box-sub">三类权威分开：推理状态、用户展示、审批执行</text>
+      <text x="22" y="104" class="body">
+        <tspan x="22" dy="0">PG ai_checkpoints：完整图状态/tool 中间态/interrupt/分叉</tspan>
+        <tspan x="22" dy="26">MySQL messages：human/ai、attachments、flags、created_at</tspan>
+        <tspan x="22" dy="26">MySQL agent_approvals：审批审计 + 恢复执行防重</tspan>
+        <tspan x="22" dy="26">普通链：从展示轨加载历史；Agent 链：优先 checkpoint</tspan>
+        <tspan x="22" dy="26">混合链数量分叉：以展示轨为准重建推理轨</tspan>
+        <tspan x="22" dy="26">用户消息进图/调用前落，助手消息由 collector 流后落</tspan>
+        <tspan x="22" dy="26">Agent regenerate：checkpoint 时间旅行分叉</tspan>
+        <tspan x="22" dy="26">普通 regenerate：截断展示轨并重建 checkpoint</tspan>
+        <tspan x="22" dy="26">resume：interrupt.id + PENDING→EXECUTING 原子认领</tspan>
+        <tspan x="22" dy="26">删除会话：联动 adelete_thread 清推理轨</tspan>
+        <tspan x="22" dy="26">常规展示落库 fail-soft；截断失败显式报错</tspan>
+        <tspan x="22" dy="26">扩展关键：PG/MySQL 共享是多实例恢复与防重前提</tspan>
+        <tspan x="22" dy="26">本地文件、进程缓存和内存状态都不是会话权威</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(844,564)">
+      <rect width="760" height="522" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">Prompt / Context / 评测闭环</text>
+      <text x="22" y="70" class="box-sub">主链钩子化，观测 fail-soft，管理面独立鉴权</text>
+      <text x="22" y="104" class="body">
+        <tspan x="22" dy="0">prompteng：模板 CRUD、draft/active/archived、禁用</tspan>
+        <tspan x="22" dy="26">激活缓存：主链同步读取；rules.* 热更新规则块</tspan>
+        <tspan x="22" dy="26">模板渲染：简单变量替换，避免模板注入</tspan>
+        <tspan x="22" dy="26">contexteng：检索事件、Context 快照、策略、指标</tspan>
+        <tspan x="22" dy="26">快照：system/history/tool token、usage、耗时、截断</tspan>
+        <tspan x="22" dy="26">MCP 审计：脱敏参数/结果、状态、耗时、Request ID</tspan>
+        <tspan x="22" dy="26">管理 API：/v1/pe、/v1/cx → JWT + 权限快照</tspan>
+        <tspan x="22" dy="26">eval report：独立 service-key 上报端点</tspan>
+        <tspan x="22" dy="26">五套件：tool/e2e/quality/regression/retrieval</tspan>
+        <tspan x="22" dy="26">检索评测复用 search_chunks，不测 Java rag-service</tspan>
+        <tspan x="22" dy="26">当前 token 部分仍估算；多实例缓存主动失效待增强</tspan>
+        <tspan x="22" dy="26">观测写库独立 session/后台任务，不能拖垮对话</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(1644,564)">
+      <rect width="1052" height="522" rx="14" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
+      <text x="22" y="36" class="box-title">独立 Java 知识库 · rag-service :26016</text>
+      <text x="22" y="70" class="box-sub">Spring Boot · 当前由 ai-service search_internal_knowledge 工具调用，不是前端直接后端</text>
+      <text x="22" y="104" class="body">
+        <tspan x="22" dy="0">接入鉴权：独立 RAG_SERVICE_KEY + 用户头，或 Bearer JWT 验签</tspan>
+        <tspan x="22" dy="26">知识库：/api/rag/kbs；按 ownerUserId 隔离</tspan>
+        <tspan x="22" dy="26">文档：当前只接受 PDF → PDFBox → 句子边界/重叠切分</tspan>
+        <tspan x="22" dy="26">检索：/api/rag/search，只返回 chunks，不生成答案</tspan>
+        <tspan x="22" dy="26">问答：/api/rag/kbs/{kbId}/chat，非流式答案 + references</tspan>
+        <tspan x="22" dy="26">向量：pgvector L2，单库或当前用户全部库合并 Top-K</tspan>
+        <tspan x="22" dy="26">模型：Embedding/Chat 经 model-gateway，默认 v3/qwen-plus/1024 维</tspan>
+        <tspan x="22" dy="26">存储：集成启动 pgvector profile → PG rag_db</tspan>
+        <tspan x="22" dy="26">本地默认 H2 + 内存向量仅体验/应急，重启语义不同</tspan>
+        <tspan x="22" dy="26">与 ai-service 的 ai_rag、RRF/BM25、eval retrieval 完全分开</tspan>
+        <tspan x="22" dy="26">当前缺口：Chat/Embedding 客户端未继续透传 X-Request-Id</tspan>
+        <tspan x="22" dy="26">扩展边界：知识库权限、文档类型、检索质量可独立演进</tspan>
+      </text>
+    </g>
+  </g>
+
+  <path d="M850 2380 L850 2412" class="flow-blue"/>
+  <text x="870" y="2403" class="small">Chat / Router / Embedding · X-Channel-Key / User / Request-Id</text>
+  <path d="M2250 2380 L2250 2412" class="flow-blue"/>
+  <text x="2270" y="2403" class="small">RAG Chat / Embedding</text>
+
+  <!-- L4 模型网关 -->
+  <g transform="translate(40,2420)">
+    <rect width="2720" height="550" rx="18" fill="#F5F3FF" stroke="#C4B5FD" class="band"/>
+    <text x="24" y="38" class="layer-title">L4 · model-gateway 模型资源治理层 :26015</text>
+    <text x="24" y="64" class="layer-sub">实际调用：access → routing → adapter → client；invoke 仅编排，metering 横切配额、成本与日志；四层是同一服务内的代码边界</text>
+
+    <g transform="translate(24,86)">
+      <rect width="630" height="420" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">① 接入层 · access / auth</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">/v1：内部 service key；用户头只限流/计量</tspan>
+        <tspan x="22" dy="26">/api：NestJS JWT + 权限快照与主动失效</tspan>
+        <tspan x="22" dy="26">access：模型参数、日配额、全局/用户 QPM</tspan>
+        <tspan x="22" dy="26">渠道 QPM 在每次真实渠道尝试时执行</tspan>
+        <tspan x="22" dy="26">RequestIdFilter：MDC / 响应头 / finally</tspan>
+        <tspan x="22" dy="26">channels：地址/密钥/模型/协议/优先级/单价</tspan>
+        <tspan x="22" dy="26">GET /api/channels/formats：已安装协议列表</tspan>
+        <tspan x="22" dy="26">保存渠道校验 upstreamFormat；模型发现走适配链</tspan>
+        <tspan x="22" dy="26">真实上游地址与 key 不下发浏览器</tspan>
+        <tspan x="22" dy="26">专用内部接口供 ASR/rerank 运行时取密钥</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(694,86)">
+      <rect width="630" height="420" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">② 路由层 · routing</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">ModelEndpoint = ChannelEntity + 逻辑模型</tspan>
+        <tspan x="22" dy="26">逻辑模型 → 候选端点；渠道按 id 去重</tspan>
+        <tspan x="22" dy="26">显式 X-Channel-Key 优先，其次 channels.priority</tspan>
+        <tspan x="22" dy="26">熔断过滤、半开探针与最大 Fallback 次数</tspan>
+        <tspan x="22" dy="26">recordOutcome：把真实调用结果反馈健康状态</tspan>
+        <tspan x="22" dy="26">仅可重试错误切换；业务 400 保持原状态</tspan>
+        <tspan x="22" dy="26">流式仅在输出前切换，已输出正文绝不重放</tspan>
+        <tspan x="22" dy="26">全局/用户 QPM 每次客户端请求只扣一次</tspan>
+        <tspan x="22" dy="26">Redis 共享治理状态；故障可降级本地</tspan>
+        <tspan x="22" dy="26">边界：不转换厂商报文，不直接发送 HTTP</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(1364,86)">
+      <rect width="630" height="420" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">③ 适配层 · adapter</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">ProviderAdapterRegistry 按 upstreamFormat 选择</tspan>
+        <tspan x="22" dy="26">重复格式启动失败；未知格式保存时明确拒绝</tspan>
+        <tspan x="22" dy="26">ProviderRequest：厂商 path / body / headers</tspan>
+        <tspan x="22" dy="26">ProviderAdapter：请求、响应、错误与 usage 归一化</tspan>
+        <tspan x="22" dy="26">StreamNormalizer：跨 TCP chunk 的 SSE 事件边界</tspan>
+        <tspan x="22" dy="26">ProviderFailure：HTTP 状态与 retryable 语义</tspan>
+        <tspan x="22" dy="26">当前内置 openai：Chat / Embedding / Models / SSE</tspan>
+        <tspan x="22" dy="26">OpenAI 兼容新来源：只新增渠道配置</tspan>
+        <tspan x="22" dy="26">Anthropic/Gemini 原生协议：当前尚未内置</tspan>
+        <tspan x="22" dy="26">未来按需新增 Adapter Bean，不改路由与 client</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(2034,86)">
+      <rect width="662" height="420" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">④ 实例层 · client</text>
+      <text x="22" y="70" class="body">
+        <tspan x="22" dy="0">UpstreamClient：一个端点的真实 HTTP/SSE I/O</tspan>
+        <tspan x="22" dy="26">ChannelAuth：运行时补认证；处理连接/读取超时</tspan>
+        <tspan x="22" dy="26">非流式 RestClient；流式 JDK HttpClient</tspan>
+        <tspan x="22" dy="26">上游流式只接受 HTTP 200，不提交空成功 SSE</tspan>
+        <tspan x="22" dy="26">边界：不选备用渠道，不理解厂商报文</tspan>
+      </text>
+      <line x1="22" y1="206" x2="640" y2="206" stroke="#E2E8F0"/>
+      <text x="22" y="234" class="box-sub">横切 · metering / stats / 安全</text>
+      <text x="22" y="264" class="body">
+        <tspan x="22" dy="0">TPM 预扣/多退少补/失败退还；日配额与成本快照</tspan>
+        <tspan x="22" dy="26">invoke_logs：逐次尝试的 token/成本/耗时/路由</tspan>
+        <tspan x="22" dy="26">log_model_gateway：运行日志，不是计量账单</tspan>
+        <tspan x="22" dy="26">渠道 key 可 AES-256-GCM；断连流尾有限宽限</tspan>
+      </text>
+    </g>
+  </g>
+
+  <path d="M1400 2970 L1400 3002" class="flow-blue"/>
+  <text x="1420" y="2993" class="small">上游模型 / 数据落库 / 缓存与外部资源</text>
+
+  <!-- L5 数据与外部资源 -->
+  <g transform="translate(40,3010)">
+    <rect width="2720" height="730" rx="18" fill="#FFF7ED" stroke="#FDBA74" class="band"/>
+    <text x="24" y="38" class="layer-title">L5 · 数据、状态与外部资源层</text>
+    <text x="24" y="64" class="layer-sub">边界：先区分权威数据库、共享治理状态、运行时文件与第三方服务；共享物理 MySQL 不等于可以跨域直读</text>
+
+    <g transform="translate(24,86)">
+      <rect width="650" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">MySQL · ai_agent</text>
+      <text x="22" y="68" class="box-sub">业务/展示/审批/治理共享物理库，按域分权</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">NestJS：users/departments/job_levels/permissions</tspan>
+        <tspan x="22" dy="25">绑定/audit_logs/user_chat_settings/log_nestjs</tspan>
+        <tspan x="22" dy="25">ai-service：conversations/messages/agent_approvals</tspan>
+        <tspan x="22" dy="25">pe_*/cx_*、external_tool、log_ai_service</tspan>
+        <tspan x="22" dy="25">gateway：channels/policies/invoke_logs/alerts</tspan>
+        <tspan x="22" dy="25">log_model_gateway 独立运行日志</tspan>
+        <tspan x="22" dy="25">跨域读取通过 internal API，不恢复跨库直读</tspan>
+        <tspan x="22" dy="25">生产：migration、备份、索引、保留期、最小 DB 权限</tspan>
+        <tspan x="22" dy="25">高体量表：invoke_logs/cx/pe/log 需重点归档与分区评估</tspan>
+        <tspan x="22" dy="25">审批防重和多服务一致性依赖可靠共享数据库</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(714,86)">
+      <rect width="720" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">PostgreSQL · pgvector / Checkpoints</text>
+      <text x="22" y="68" class="box-sub">同一 PG 可承载多个逻辑库，但权威与 owner 不同</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">ai_checkpoints：LangGraph checkpoints/blobs/writes</tspan>
+        <tspan x="22" dy="25">  owner：ai-service；HITL、恢复、regenerate、多实例共享</tspan>
+        <tspan x="22" dy="25">ai_rag：ai-service 个人 documents/chunks，按 user_id</tspan>
+        <tspan x="22" dy="25">  pgvector 向量列 + HNSW；文档/chunk 同库事务</tspan>
+        <tspan x="22" dy="25">rag_db：Java knowledge_bases/documents/document_chunks</tspan>
+        <tspan x="22" dy="25">  owner：rag-service；知识库 ownerUserId 隔离</tspan>
+        <tspan x="22" dy="25">资源关注：向量维度/索引/连接池/ Vacuum /备份</tspan>
+        <tspan x="22" dy="25">checkpoint 与消息删除、保留期和容量增长需联动治理</tspan>
+        <tspan x="22" dy="25">开发端口 5433；不要用 H2/内存向量推断生产语义</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(1474,86)">
+      <rect width="520" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">Redis · 共享治理状态</text>
+      <text x="22" y="68" class="box-sub">不是业务权威库</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">NestJS：登录失败计数与锁定</tspan>
+        <tspan x="22" dy="25">Gateway：QPM / TPM 预扣与结算</tspan>
+        <tspan x="22" dy="25">Gateway：熔断状态 / HALF_OPEN 探针</tspan>
+        <tspan x="22" dy="25">Gateway：用户日 token 配额</tspan>
+        <tspan x="22" dy="25">开关关闭：进程内存，单实例语义</tspan>
+        <tspan x="22" dy="25">故障降级：本地 failover + 探活恢复</tspan>
+        <tspan x="22" dy="25">资源：TTL、key 前缀、内存、Lua 原子性</tspan>
+        <tspan x="22" dy="25">风险：降级期间多实例限流/配额变弱</tspan>
+        <tspan x="22" dy="25">建议：监控降级事件，而非只看 Redis 是否在线</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(2034,86)">
+      <rect width="662" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">文件、日志与本地进程状态</text>
+      <text x="22" y="68" class="box-sub">多实例与生命周期治理的重点</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">UPLOAD_DIR：个人 RAG 原文件，rebuild 依赖</tspan>
+        <tspan x="22" dy="25">NestJS 附件：文本/图片/PDF/DOCX 临时处理</tspan>
+        <tspan x="22" dy="25">本地缓存：providers 15s、Prompt 缓存、权限快照</tspan>
+        <tspan x="22" dy="25">MCP 工具缓存：用户×Server LRU + TTL</tspan>
+        <tspan x="22" dy="25">运行日志：MySQL 批量写入，失败静默降级 stderr</tspan>
+        <tspan x="22" dy="25"> uploads/ 与运行时数据不进 Git</tspan>
+        <tspan x="22" dy="25">多实例风险：本地文件不可共享、缓存失效不同步</tspan>
+        <tspan x="22" dy="25">安全：上传内容、日志 PII、密钥与审计保留策略</tspan>
+        <tspan x="22" dy="25">建议方向：对象存储/共享卷 + 集中日志与指标</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(24,524)">
+      <rect width="2672" height="166" rx="14" class="box"/>
+      <text x="22" y="34" class="box-title">外部服务与网络出口</text>
+      <text x="22" y="68" class="body">
+        <tspan x="22" dy="0">上游模型出口：当前内置 OpenAI 兼容适配，聊天/分类/Embedding 统一经网关；Anthropic/Gemini 原生协议需未来新增适配器后接入</tspan>
+        <tspan x="22" dy="26">Dashscope ASR：ai-service 专用 SDK 直连；天气 wttr.in / 高德等由内部工具调用；external_tool 与 channels 是不同密钥域</tspan>
+        <tspan x="22" dy="26">公共 Python RAG :26020：可选 PUBLIC_KB_*；第三方 MCP Server：可选 MCP_SERVERS；均需独立凭据、超时、出站 ACL、结果截断与提示注入防护</tspan>
+        <tspan x="22" dy="26">出口故障语义：工具尽量 error-as-text；MCP 单 Server fail-soft；模型调用由网关限流/熔断/fallback；不能用“直连兜底”绕过治理</tspan>
+      </text>
+    </g>
+  </g>
+
+  <!-- 架构师评估 -->
+  <g transform="translate(40,3780)">
+    <rect width="2720" height="1020" rx="18" fill="#FDF2F8" stroke="#F9A8D4" class="band"/>
+    <text x="24" y="38" class="layer-title">架构师评估 · 缺口、优化优先级与目标部署</text>
+    <text x="24" y="64" class="layer-sub">以下为基于当前代码的改进建议，不代表已经落地；P0=生产前优先核验，P1=近期结构优化，P2=持续演进</text>
+
+    <g transform="translate(24,86)">
+      <rect width="860" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">A. 资源、性能与可靠性</text>
+      <text x="22" y="70" class="p0">P0 · 先保证可恢复与可排障</text>
+      <text x="22" y="98" class="body">
+        <tspan x="22" dy="0">• MySQL/PG/Redis 备份、恢复演练、容量与保留期</tspan>
+        <tspan x="22" dy="25">• checkpoint/messages/uploads/invoke_logs 生命周期联动</tspan>
+        <tspan x="22" dy="25">• 统一健康/就绪指标；Redis 降级和网关 fallback 告警</tspan>
+      </text>
+      <text x="22" y="190" class="p1">P1 · 消除同步瓶颈与单实例资源</text>
+      <text x="22" y="218" class="body">
+        <tspan x="22" dy="0">• RAG rebuild 后台任务 + 进度 + 重试，避免长请求</tspan>
+        <tspan x="22" dy="25">• uploads 改对象存储/共享存储，支撑多实例重建</tspan>
+        <tspan x="22" dy="25">• HTTP/DB/Redis 池、超时、背压与慢查询基线</tspan>
+        <tspan x="22" dy="25">• 大日志表索引/分区/归档；集中 metrics/tracing</tspan>
+        <tspan x="22" dy="25">• len/1.6 估算逐步换真实 tokenizer/usage 对账</tspan>
+      </text>
+      <text x="22" y="365" class="p2">P2 · 压测后按瓶颈扩容，不预先堆多 Agent</text>
+    </g>
+
+    <g transform="translate(924,86)">
+      <rect width="860" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">B. 安全、权限与秘密管理</text>
+      <text x="22" y="70" class="p0">P0 · 生产安全基线</text>
+      <text x="22" y="98" class="body">
+        <tspan x="22" dy="0">• 强制渠道加密主密钥；禁止明文与共享默认 key</tspan>
+        <tspan x="22" dy="25">• 按调用方拆分 service key，建立轮换/吊销流程</tspan>
+        <tspan x="22" dy="25">• 核验 refresh token 轮换、注销与服务端吊销策略</tspan>
+        <tspan x="22" dy="25">• TLS/反向代理/CORS/下游端口封闭/最小 DB 权限</tspan>
+        <tspan x="22" dy="25">• 上传类型/内容/病毒与路径安全；日志 PII 脱敏</tspan>
+      </text>
+      <text x="22" y="240" class="p1">P1 · 工具与数据边界</text>
+      <text x="22" y="268" class="body">
+        <tspan x="22" dy="0">• MCP Server 白名单、出站 ACL、描述/结果注入扫描</tspan>
+        <tspan x="22" dy="25">• 写工具按参数风险审批，持续验证防重与审计</tspan>
+        <tspan x="22" dy="25">• shared MySQL 按服务账号/表权限隔离，禁止跨域读</tspan>
+        <tspan x="22" dy="25">• 密钥域继续分离：channels / external_tool / MCP</tspan>
+      </text>
+      <text x="22" y="382" class="small">原则：BFF、Agent、MCP 都不是最终授权边界；业务服务必须再授权。</text>
+    </g>
+
+    <g transform="translate(1824,86)">
+      <rect width="872" height="408" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">C. 模块、数据与可观测性治理</text>
+      <text x="22" y="70" class="p0">P0 · 先修明确的不一致</text>
+      <text x="22" y="98" class="body">
+        <tspan x="22" dy="0">• ai-service 模板 RAG_SERVICE_* 与代码 INTERNAL_KB_* 对齐</tspan>
+        <tspan x="22" dy="25">• 生产 DDL 统一 migration，避免 synchronize/update 漂移</tspan>
+      </text>
+      <text x="22" y="165" class="p1">P1 · 补齐跨层一致性</text>
+      <text x="22" y="193" class="body">
+        <tspan x="22" dy="0">• rag-service 接入并透传 Request ID，接统一 trace</tspan>
+        <tspan x="22" dy="25">• providers/Prompt 多实例缓存主动失效或 Redis 广播</tspan>
+        <tspan x="22" dy="25">• 路由、工具、检索、成本指标接 CI eval 与告警</tspan>
+        <tspan x="22" dy="25">• 个人 RAG 解析/重试/进度与 Java RAG 文档能力分别演进</tspan>
+        <tspan x="22" dy="25">• 保留三条 RAG 边界，禁止为“统一”而混表混评测</tspan>
+      </text>
+      <text x="22" y="335" class="p2">P2 · 长期结构演进</text>
+      <text x="22" y="363" class="body">
+        <tspan x="22" dy="0">• 按域拆 schema/账号；摘要记忆/长期记忆先评测再上线</tspan>
+        <tspan x="22" dy="25">• 多 Agent 仅在单 Agent 工具与恢复体系稳定后考虑</tspan>
+      </text>
+    </g>
+
+    <g transform="translate(24,534)">
+      <rect width="1300" height="442" rx="14" class="box"/>
+      <text x="22" y="36" class="box-title">D. 推荐实施顺序与验收口径</text>
+      <text x="22" y="72" class="box-sub">阶段 1 · 生产基线</text>
+      <text x="22" y="100" class="body">
+        <tspan x="22" dy="0">配置/密钥/权限/网络/DDL/备份核验 → 安全与恢复演练通过</tspan>
+      </text>
+      <text x="22" y="142" class="box-sub">阶段 2 · 全链可观测</text>
+      <text x="22" y="170" class="body">
+        <tspan x="22" dy="0">统一 Request ID/trace → logs + metrics + invoke_logs + cx/pe 能互相定位</tspan>
+      </text>
+      <text x="22" y="212" class="box-sub">阶段 3 · 资源与异步化</text>
+      <text x="22" y="240" class="body">
+        <tspan x="22" dy="0">上传共享化、RAG rebuild 后台化、连接池/索引/归档/压测 → 有容量基线</tspan>
+      </text>
+      <text x="22" y="282" class="box-sub">阶段 4 · 质量与成本闭环</text>
+      <text x="22" y="310" class="body">
+        <tspan x="22" dy="0">五类 eval 接 CI → 工具/路由/Prompt/检索变化均有前后报告与成本对照</tspan>
+      </text>
+      <text x="22" y="352" class="box-sub">阶段 5 · 按真实瓶颈扩展</text>
+      <text x="22" y="380" class="body">
+        <tspan x="22" dy="0">服务副本、HA、缓存广播、schema 拆分 → 以 SLO、错误率、token 成本驱动</tspan>
+      </text>
+      <text x="22" y="420" class="small">每项都要写清 owner、指标、回滚方式；不要只以“服务能启动”作为架构验收。</text>
+    </g>
+
+    <g transform="translate(1364,534)">
+      <rect width="1308" height="442" rx="14" class="recommend"/>
+      <text x="22" y="36" class="box-title" fill="#6D28D9">E. 目标部署参考（建议，非当前现状）</text>
+      <text x="22" y="72" class="body">
+        <tspan x="22" dy="0">用户 → DNS/CDN/WAF（可选）→ TLS 反向代理/负载均衡</tspan>
+        <tspan x="22" dy="27">├─ 两个前端：静态资源托管/CDN，版本化构建与回滚</tspan>
+        <tspan x="22" dy="27">└─ NestJS 多副本：唯一公开 API 入口，限制下游服务网络来源</tspan>
+        <tspan x="22" dy="27">    ├─ ai-service 多副本：共享 PG checkpoint/MySQL/对象存储</tspan>
+        <tspan x="22" dy="27">    ├─ rag-service 多副本：共享 rag_db，统一模型出口</tspan>
+        <tspan x="22" dy="27">    └─ model-gateway 多副本：共享 Redis 限流/熔断/配额</tspan>
+        <tspan x="22" dy="27">数据：MySQL/PG 高可用与备份；Redis 持久化按治理需求配置</tspan>
+        <tspan x="22" dy="27">异步：RAG ingest/rebuild worker、任务进度、重试与死信</tspan>
+        <tspan x="22" dy="27">秘密：Secret Manager/环境注入 + 轮换；按服务最小权限</tspan>
+        <tspan x="22" dy="27">观测：集中日志 + metrics + distributed tracing + 成本看板</tspan>
+        <tspan x="22" dy="27">发布：migration 先行、滚动发布、健康/就绪探针、回滚预案</tspan>
+        <tspan x="22" dy="27">SLO：可用性、首 token/总时延、工具成功率、检索质量、成本/用户</tspan>
+        <tspan x="22" dy="27">扩容依据：CPU/内存/连接池/队列/DB/上游配额，而非仅请求数</tspan>
+      </text>
+      <text x="22" y="420" class="small">目标原则：计算副本可替换，权威状态外置；所有外部出口可治理，所有写操作可审计。</text>
+    </g>
+  </g>
+
+  <text x="50" y="4855" class="small">依据：当前 packages 源码、application.yml、.env.example 与启动脚本。优化建议需结合实际部署、数据量和安全等级评审后实施。</text>
+  <text x="2750" y="4855" text-anchor="end" class="small">配套文字索引：相关文档集合/项目架构说明.md</text>
+</svg>

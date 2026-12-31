@@ -2,6 +2,7 @@ import { All, Controller, Logger, Req, Res } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Request, Response as ExpressResponse } from 'express';
 import { RequirePerm } from '../auth/permissions.decorator';
+import { UpstreamClient } from '../common/upstream-client';
 import { PERM_AUTH } from '../users/permission-codes';
 import { proxyForward } from './proxy-forward';
 
@@ -17,7 +18,10 @@ import { proxyForward } from './proxy-forward';
 export class AiServiceProxyController {
   private readonly logger = new Logger(AiServiceProxyController.name);
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly upstream: UpstreamClient,
+  ) {}
 
   @All('v1/pe/{*splat}')
   @All('v1/cx/{*splat}')
@@ -28,6 +32,7 @@ export class AiServiceProxyController {
       baseUrl:
         this.config.get<string>('AI_SERVICE_URL') ?? 'http://localhost:26010',
       unreachableLabel: 'AI 服务连接失败',
+      client: this.upstream,
       extraHeaders: {
         ...(serviceKey ? { 'X-Service-Key': serviceKey } : {}),
         'X-User-Id': user.userId,

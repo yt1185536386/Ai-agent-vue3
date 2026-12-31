@@ -3,32 +3,29 @@ package com.v3agent.gateway.ratelimit;
 import com.v3agent.gateway.common.BizException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 用户级日 token 预算(进程内存固定窗口,按自然日重置)。
+ * 用户级日 token 预算(固定窗口,按自然日重置)。
  * 与 QPM/TPM 分钟级限流互补:TPM 防瞬时冲高,本组件防单日累计失控
  * (如 Agent 循环异常反复调用、账号被盗用后持续消耗)。
  * gateway.quota.daily-tokens-per-user > 0 时启用,默认 0 关闭。
- * 注意:多实例部署时各实例独立计数(不共享);需要精确共享时应迁 Redis
- * (与 RateLimitStore 的 H1 Redis 化同思路)。
+ *
+ * 多实例:计数委托 QuotaStore(gateway.redis.enabled=true 走 Redis 共享,
+ * 缺省进程内存单实例)。存储故障时 fail-open(配额是成本控制不是鉴权,
+ * 宁可放行也不阻塞业务),错误记日志。
  */
 @Slf4j
-@Component
 public class DailyQuota {
 
     private final long limit;
+    private final QuotaStore store;
 
-    /** key: yyyy-MM-dd|userId → 当日已用 token(只增,跨天自然换 key) */
-    private final Map<String, AtomicLong> usage = new ConcurrentHashMap<>();
-
-    public DailyQuota(@Value("${gateway.quota.daily-tokens-per-user:0}") long limit) {
+    public DailyQuota(@Value("${gateway.quota.daily-tokens-per-user:0}") long limit,
+                      QuotaStore store) {
         this.limit = limit;
+        this.store = store;
     }
 
     public boolean enabled() {
@@ -44,7 +41,13 @@ public class DailyQuota {
         if (!enabled()) {
             return;
         }
-        long used = usage.getOrDefault(key(userId), new AtomicLong(0)).get();
+        long used;
+        try {
+            used = store.get(key(userId));
+        } catch (Exception e) {
+            log.error("日配额读取失败,本次放行(fail-open): {}", e.getMessage());
+            return;
+        }
         if (used >= limit) {
             throw BizException.rateLimited(
                     "已超出当日 token 预算上限(" + limit + "),请明日再试或联系管理员调整配额");
@@ -56,16 +59,19 @@ public class DailyQuota {
         if (!enabled() || tokens <= 0) {
             return;
         }
-        usage.computeIfAbsent(key(userId), k -> new AtomicLong()).addAndGet(tokens);
-        // 防内存膨胀:条目过多时清掉非本日的历史 key
-        if (usage.size() > 10_000) {
-            String today = LocalDate.now().toString();
-            usage.keySet().removeIf(k -> !k.startsWith(today));
+        try {
+            store.addAndGet(key(userId), tokens);
+        } catch (Exception e) {
+            log.error("日配额记账失败(fail-open,不影响本次调用): {}", e.getMessage());
         }
     }
 
-    /** 查询某用户当日已用量(管理端展示/调试用) */
+    /** 查询某用户当日已用量(管理端展示/调试用);存储故障返回 -1 */
     public long usedToday(String userId) {
-        return usage.getOrDefault(key(userId), new AtomicLong(0)).get();
+        try {
+            return store.get(key(userId));
+        } catch (Exception e) {
+            return -1;
+        }
     }
 }

@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { UpstreamClient } from '../common/upstream-client';
 
 /** 供调用方(ChatService)使用的来源配置视图 */
 export interface ProviderConfig {
@@ -45,7 +46,10 @@ export class ModelsService {
   private readonly logger = new Logger(ModelsService.name);
   private providerCache: { at: number; data: ProviderConfig[] } | null = null;
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly upstream: UpstreamClient,
+  ) {}
 
   /**
    * 启用的来源(网关 internal 接口,status=1 且配置了 channelKey,按优先级排序)。
@@ -90,9 +94,10 @@ export class ModelsService {
     // internal 接口挂在该 origin 的 /v1/channels,需剥掉 /v1 后缀防 /v1/v1
     const origin = base.endsWith('/v1') ? base.slice(0, -3) : base;
     const serviceKey = this.config.get<string>('MODEL_API_KEY') ?? '';
-    const resp = await fetch(`${origin}/v1/channels`, {
+    const resp = await this.upstream.fetch(`${origin}/v1/channels`, {
       headers: { 'X-Service-Key': serviceKey },
-      signal: AbortSignal.timeout(5_000),
+      timeoutMs: 5_000,
+      label: '模型网关渠道查询',
     });
     if (!resp.ok) {
       throw new Error(`网关渠道查询失败: HTTP ${resp.status}`);

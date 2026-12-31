@@ -47,6 +47,9 @@ gateway:
     # 只校验 NestJS 签发的 JWT(共享密钥),本网关不签发,故无过期时间配置
     # 不提供默认密钥:缺失时 JwtUtil 拒绝启动(默认密钥进仓库 = 人人可伪造管理端 token)
     secret: ${JWT_SECRET:}
+  # 服务密钥分级(推荐):JSON 映射,每个内部调用方持独立密钥;
+  # 未配置时回退下方 service-key 单密钥
+  accepted-service-keys: ${GATEWAY_ACCEPTED_SERVICE_KEYS:}
   crypto:
     # 渠道 apiKey 加密主密钥(32 字节 Base64,生成: openssl rand -base64 32)
     # 未配置时密钥保持明文存储并告警,生产环境必须配置

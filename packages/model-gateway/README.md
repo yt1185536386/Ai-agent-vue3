@@ -21,7 +21,7 @@
 - **NestJS**:用户/部门/职级/权限的唯一权威,JWT 只在这里签发,业务规则引擎只在这里实现。
   权限模型 = `isSuperAdmin` + 两维绑定:职级批量绑定 + 个人逐项覆盖(个人优先于职级)。
 - **model-gateway**:不持有用户权限语义。`/v1/**` 只认内部服务密钥
-  (与 NestJS↔ai-service 的 `NESTJS_SERVICE_KEY` 同值),用户身份经
+  (推荐按调用方配置独立密钥),用户身份经
   `X-User-Id` / `X-Username`(URL 编码)透传,仅作用户维度限流/计量。
 - 管理端 UI(ServerManegeUI)登录走 NestJS;本网关只**校验** NestJS 签发的
   JWT(共享密钥),不签发。权限/禁用状态每次请求从共享 users 表重读并解析
@@ -34,8 +34,16 @@
 | 部门/职级/权限 | — | 只读共享 NestJS 表,model-gateway 仅做权限码校验 |
 | 仓库管理 | `repo` | 模型渠道接入点:baseUrl/apiKey/模型列表/channelKey/优先级/启停;`X-Channel-Key` 头按 key 精确路由,缺省按模型列表匹配 |
 | 限流熔断 | `ratelimit` | 令牌桶限流(QPM/TPM,全局/用户/渠道维度)+ 滑动窗口失败率熔断 |
-| 模型调用 | `invoke` | `/v1/chat/completions`(SSE 流式原生透传)/ `/v1/embeddings` / `/v1/models`,计量落库(`invoke_logs`,流式从流末 usage 块提取真实 token 用量) |
+| 模型调用 | `invoke` | `/v1/chat/completions`(SSE 流式)/ `/v1/embeddings` / `/v1/models`,只编排四层调用链 |
+| 接入治理 | `access` | 模型参数校验、全局/用户/渠道限流、日配额;不感知厂商协议 |
+| 路由 | `routing` | 逻辑模型 → 候选端点、显式渠道、优先级、熔断过滤与健康结果反馈 |
+| 协议适配 | `adapter` | 厂商请求/响应/SSE/错误/usage 归一化;按 `upstreamFormat` 注册 |
+| 实例调用 | `client` | 单个端点的 baseUrl、认证、连接超时和真实 HTTP/SSE I/O |
+| 计量 | `metering` | TPM 预扣/结算、真实用量、成本快照、日配额和 `invoke_logs` |
 | 故障转移 | `invoke` | 同模型候选链,连接/超时/408/429/部分5xx 才切换;非流式响应已返回后不重试,流式仅输出前切换 |
+| 数据概览 | `stats` | 看板聚合:调用量/Token/QPM/TPM/错误率/用户×模型分布/趋势 |
+
+新增 OpenAI 兼容来源只需配置渠道;新增原生协议见[模型来源适配指南](docs/provider-adapter-guide.md)。
 
 ### 故障转移配置
 
@@ -50,7 +58,6 @@ MODEL_FALLBACK_MAX_ATTEMPTS=2 # 含主渠道的最大尝试数,默认主+备一�
 
 ai-service 侧另有 `MODEL_STRICT_GATEWAY=true`(见 `.env.example`):开启后,渠道元数据
 接口故障也禁止通过环境变量直连上游绕过本网关。
-| 数据概览 | `stats` | 看板聚合:调用量/Token/QPM/TPM/错误率/用户×模型分布/趋势 |
 
 ## 运行
 
@@ -73,14 +80,16 @@ powershell -File run-mysql.ps1
 
 ```
 # /v1: 内部调用方(ai-service 等),X-Service-Key 或 Authorization: Bearer <service-key>
-POST /v1/chat/completions              OpenAI 兼容入口(stream=true 时 SSE 原生透传)
-POST /v1/embeddings                    embedding 透传(RAG 向量化)
-GET  /v1/models                        模型列表(带 X-Channel-Key 透传该渠道上游,否则本地聚合)
+POST /v1/chat/completions              OpenAI 兼容入口(上游 SSE 经适配层归一化)
+POST /v1/embeddings                    embedding(RAG 向量化,按适配器能力支持)
+GET  /v1/models                        模型列表(带 X-Channel-Key 时经适配器查询上游,否则本地聚合)
 
 # /api: 管理端(ServerManegeUI),NestJS 签发的 JWT
 GET  /api/auth/me                      当前用户
 GET  /api/users                        用户列表(只读)
 GET|POST|PUT|DELETE /api/channels      渠道管理(仅超级管理员)
+GET  /api/channels/formats             已安装的协议适配器
+POST /api/channels/fetch-models        按所选协议获取上游模型列表(仅超级管理员)
 GET|POST|PUT|DELETE /api/policies      限流/熔断策略(需 `policy:manage`)
 GET  /api/policies/{id}/circuit-state  熔断器实时状态(需 `policy:manage`)
 POST /api/invoke/chat                  调试台调用(登录即可)

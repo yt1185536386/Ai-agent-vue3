@@ -13,6 +13,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { ConfigService } from '@nestjs/config';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { UpstreamClient } from '../common/upstream-client';
 
 /**
  * 语音识别(ASR)转发路由:
@@ -22,7 +23,10 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 @Controller('v1/asr')
 @UseGuards(JwtAuthGuard)
 export class AsrController {
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    private readonly upstream: UpstreamClient,
+  ) {}
 
   @Post('transcribe')
   @UseInterceptors(
@@ -54,26 +58,20 @@ export class AsrController {
       new Blob([new Uint8Array(file.buffer)], { type: 'audio/wav' }),
       file.originalname || 'voice.wav',
     );
-    let upstream: Response;
-    try {
-      upstream = await fetch(`${aiServiceUrl}/v1/asr/transcribe`, {
+    const upstream = await this.upstream.fetch(
+      `${aiServiceUrl}/v1/asr/transcribe`,
+      {
         method: 'POST',
         headers: {
           'X-Service-Key': serviceKey,
           'X-User-Id': String((req.user as { userId: string }).userId),
         },
         body: fd,
-      });
-    } catch (error) {
-      const reason =
-        (error as { cause?: { code?: string } })?.cause?.code ??
-        (error as Error)?.message ??
-        String(error);
-      throw new HttpException(
-        { error: { message: `AI 服务连接失败: ${reason}` } },
-        HttpStatus.BAD_GATEWAY,
-      );
-    }
+        request: req,
+        timeoutMs: 120_000,
+        label: 'AI 语音服务',
+      },
+    );
     const data = (await upstream.json().catch(() => ({}))) as {
       text?: string;
       error?: { message?: string };

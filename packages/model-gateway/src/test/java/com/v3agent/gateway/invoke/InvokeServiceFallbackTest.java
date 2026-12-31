@@ -3,13 +3,21 @@ package com.v3agent.gateway.invoke;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
+import com.v3agent.gateway.access.InvokeAccessService;
+import com.v3agent.gateway.adapter.OpenAiCompatibleAdapter;
+import com.v3agent.gateway.adapter.ProviderAdapterRegistry;
 import com.v3agent.gateway.auth.CurrentUser;
+import com.v3agent.gateway.client.UpstreamClient;
 import com.v3agent.gateway.common.BizException;
+import com.v3agent.gateway.metering.InvocationMetering;
 import com.v3agent.gateway.ratelimit.CircuitBreaker;
+import com.v3agent.gateway.ratelimit.DailyQuota;
+import com.v3agent.gateway.ratelimit.PolicyEntity;
 import com.v3agent.gateway.ratelimit.PolicyService;
 import com.v3agent.gateway.ratelimit.RateLimiter;
 import com.v3agent.gateway.repo.ChannelEntity;
 import com.v3agent.gateway.repo.ChannelService;
+import com.v3agent.gateway.routing.ModelRouter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,7 +38,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** 不起 Spring 容器,用真实本地 HTTP 验证故障转移与日志次数。 */
+/** 不起 Spring 容器,用真实本地 HTTP 验证分层编排、故障转移与日志次数。 */
 class InvokeServiceFallbackTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -41,6 +49,8 @@ class InvokeServiceFallbackTest {
     private final AtomicInteger backupHits = new AtomicInteger();
     private InvokeService service;
     private InvokeLogRepository logRepository;
+    private PolicyService policies;
+    private RateLimiter rateLimiter;
 
     @BeforeEach
     void setUp() throws IOException {
@@ -56,15 +66,21 @@ class InvokeServiceFallbackTest {
         when(channels.findEnabledByKey("primary")).thenReturn(primary);
         when(channels.findForModel("test-model")).thenReturn(List.of(primary, backup));
 
-        PolicyService policies = mock(PolicyService.class);
+        policies = mock(PolicyService.class);
         when(policies.rateLimitPolicies()).thenReturn(List.of());
         when(policies.circuitBreakerPolicies()).thenReturn(List.of());
+        rateLimiter = mock(RateLimiter.class);
+        CircuitBreaker circuitBreaker = mock(CircuitBreaker.class);
+        DailyQuota dailyQuota = mock(DailyQuota.class);
         logRepository = mock(InvokeLogRepository.class);
         when(logRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
 
-        service = new InvokeService(
-                channels, policies, mock(RateLimiter.class), mock(CircuitBreaker.class), logRepository,
-                2000, 2000, true, 2);
+        ProviderAdapterRegistry adapters = new ProviderAdapterRegistry(List.of(new OpenAiCompatibleAdapter()));
+        InvokeAccessService access = new InvokeAccessService(policies, rateLimiter, dailyQuota);
+        ModelRouter router = new ModelRouter(channels, policies, circuitBreaker, adapters, true, 2);
+        InvocationMetering metering = new InvocationMetering(rateLimiter, policies, dailyQuota, logRepository);
+        service = new InvokeService(access, router, adapters, new UpstreamClient(2000, 2000),
+                metering, channels, 65536);
     }
 
     @AfterEach
@@ -89,6 +105,22 @@ class InvokeServiceFallbackTest {
         assertEquals(0, logs.getAllValues().get(0).getStatus());
         assertEquals(1, logs.getAllValues().get(1).getStatus());
         assertEquals("backup", logs.getAllValues().get(1).getChannelName());
+    }
+
+    @Test
+    void globalRateLimitIsChargedOnceAcrossFallback() {
+        PolicyEntity global = mock(PolicyEntity.class);
+        when(global.getTargetType()).thenReturn(PolicyEntity.TARGET_GLOBAL);
+        when(policies.rateLimitPolicies()).thenReturn(List.of(global));
+        ObjectNode payload = MAPPER.createObjectNode();
+        payload.put("model", "test-model");
+        payload.putArray("messages").addObject().put("role", "user").put("content", "hello");
+
+        service.chatCompletions(user(), payload, "primary");
+
+        verify(rateLimiter).acquireOrThrow(global, null);
+        assertEquals(1, primaryHits.get());
+        assertEquals(1, backupHits.get());
     }
 
     @Test
@@ -123,6 +155,23 @@ class InvokeServiceFallbackTest {
         org.junit.jupiter.api.Assertions.assertTrue(
                 response.getContentAsString().contains("backup-answer"));
         verify(logRepository, org.mockito.Mockito.times(2)).save(any());
+    }
+
+    @Test
+    void streamRejects204InsteadOfCommittingAnEmptySuccessfulResponse() {
+        primaryStatus.set(204);
+        ObjectNode payload = MAPPER.createObjectNode();
+        payload.put("model", "test-model");
+        payload.put("stream", true);
+        payload.putArray("messages").addObject().put("role", "user").put("content", "hello");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        BizException error = assertThrows(BizException.class,
+                () -> service.chatCompletionsStream(user(), payload, "primary", response));
+
+        assertEquals(204, error.getHttpStatus());
+        assertEquals(0, backupHits.get());
+        org.junit.jupiter.api.Assertions.assertFalse(response.isCommitted());
     }
 
     private CurrentUser user() {

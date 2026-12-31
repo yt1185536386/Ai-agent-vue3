@@ -1,0 +1,621 @@
+# V3Agent 项目全面架构与功能分析
+
+> 分析基准：当前工作区源码、配置、启动脚本和测试文件。
+> 范围：`packages/` 下两个前端、四个后端、`eval` 评测包，以及当前工作树中已跟踪修改和未跟踪新增文件。
+> 结论性质：描述当前代码实际行为；README、示例配置和历史设计与代码冲突处，以代码和实际检查结果为准。
+
+## 1. 结论摘要
+
+V3Agent 是一个以 AI 对话为核心的多包单体系统，能力覆盖：
+
+- 用户登录、注册、JWT 会话、组织架构和细粒度权限；
+- OpenAI 兼容聊天接口，普通直答、流式 SSE、思考内容透传和模型切换；
+- 服务端 Agent：ReAct 工具循环、动态工具装配、MCP 第三方工具、人工审批 HITL、审批恢复和重新生成；
+- 三条知识检索链：ai-service 内嵌个人 RAG、独立 Java 知识库、可选公共 Python RAG；
+- Prompt 模板版本管理、Context 观测、检索评测和指标看板；
+- Java 模型治理网关：渠道管理、协议适配、模型路由、限流、熔断、故障转移、日配额、成本和调用计量；
+- 附件文本提取、图片/文档多模态请求和语音转写；
+- 管理端的组织权限、渠道、策略、日志、告警、Prompt/Context 和路由调试。
+
+系统的关键架构决策是：
+
+1. **NestJS 是用户身份、组织和业务权限的唯一权威**；
+2. **ai-service 是 AI 编排和会话行为的核心**，并不负责用户权限决策；
+3. **model-gateway 是聊天与 Embedding 的统一模型出口**，承担渠道治理和成本控制；
+4. **RAG 存在两套独立实现**，不能把 Java RAG 与 ai-service 内嵌 RAG 当成同一个数据库或检索算法；
+5. **会话采用推理轨和展示轨双轨持久化**，PostgreSQL checkpoint 负责 Agent 状态，MySQL messages 负责前端历史；
+6. **管理端请求原则上只暴露 NestJS 入口**，由 NestJS 反向代理下游管理 API。
+
+当前系统功能面较完整，但仍明显偏向“可运行的工程原型/内部平台”：生产迁移、跨服务集成测试、密钥返回模型、权限粒度、配置一致性和部分新安全组件的真正接线仍需补齐。
+
+## 2. 总体拓扑
+
+```text
+业务前端 my-vue-app-ts :26012 ─┐
+                                ├─ Vite /api 代理
+管理端 ServerManegeUI :26013 ──┘
+                                ▼
+                         NestJS BFF :26011
+                 JWT / 用户 / 组织 / 权限 / 业务代理
+                         │                 │
+             对话/会话/文件/ASR              管理代理
+                         ▼                 ▼
+                  ai-service :26010   model-gateway :26015
+                  路由/Agent/RAG/SSE    接入/路由/适配/治理
+                         │                 │
+        ┌────────────────┼──────────┐      ▼
+        ▼                ▼          ▼  上游模型渠道
+  MySQL ai_agent   PG ai_rag   PG checkpoints
+  展示/业务/观测    个人文档     LangGraph 推理轨
+        │
+        ├─ 可选 rag-service :26016 ── PG rag_db
+        ├─ 可选公共 Python RAG :26020
+        ├─ 可选第三方 MCP Server
+        └─ NestJS 内部业务接口
+
+Redis :6379：登录防爆破、QPM/TPM、熔断、日配额，可按实现降级为本地状态。
+```
+
+### 2.1 服务清单
+
+| 组件 | 技术 | 端口 | 主要职责 | 实际状态/依赖 |
+|---|---|---:|---|---|
+| `my-vue-app-ts` | Vue 3 + Vite + TypeScript | 26012 | 业务对话端 | 依赖 NestJS；仅有登录和 Agent 主界面路由 |
+| `ServerManegeUI` | Vue 3 + Element Plus + Pinia + ECharts | 26013 | 管理端 | 依赖 NestJS 统一代理 |
+| `NestJS` | NestJS 11 + TypeORM + MySQL | 26011 | BFF、鉴权、组织权限、业务接口 | 用户权限唯一权威 |
+| `ai-service` | FastAPI + LangGraph + SQLAlchemy | 26010 | Agent 编排、聊天、会话、内嵌 RAG、Prompt/Context、ASR | Agent/HITL 标准运行需要 PostgreSQL checkpoint |
+| `model-gateway` | Spring Boot 3.4.1 + Java 21 | 26015 | 唯一聊天/Embedding 模型出口 | 生产推荐 MySQL profile；Redis 用于共享治理状态 |
+| `rag-service` | Spring Boot 3.4.1 + Java 21 + pgvector | 26016 | 独立知识库和 PDF RAG | `pgvector` profile 才持久化；默认 H2/内存实现适合试跑 |
+| `eval` | Python CLI | 无 | 离线工具选择、E2E、质量、回归、检索评测 | in-process 复用 ai-service，不在在线链路中 |
+
+启动、端口和基础设施编排见 [`STARTUP.md`](STARTUP.md) 和 [`start-all-detached.ps1`](start-all-detached.ps1)。
+
+## 3. 核心请求链路
+
+### 3.1 登录和身份链路
+
+1. 浏览器调用 NestJS `POST /auth/login` 或 `POST /auth/register`。
+2. NestJS 查询 MySQL `users`，使用 bcrypt 校验密码。
+3. NestJS 签发 access JWT 和 refresh JWT，前端保存 access/refresh 并在 401 时单 flight 刷新。
+4. NestJS 的全局 `JwtAuthGuard` 保护用户态 API，`PermissionGuard` 再加载用户、部门、职级和有效权限码。
+5. 管理端访问 ai-service 的 Prompt/Context API 时，使用 Bearer JWT；ai-service 本地验签后调用 NestJS `/internal/auth/context` 获取权限快照。
+6. NestJS 调用 ai-service、model-gateway 和内部业务接口时使用 service key，并覆盖客户端自报的用户头。
+
+当前登录防爆破支持进程内存或 Redis；工作树中新增了 token store 设计，但它当前没有被 `AuthService` 接线，详见“风险和缺口”。
+
+### 3.2 普通聊天链路
+
+```text
+浏览器
+  → /api/v1/chat/completions
+  → NestJS ChatController
+  → NestJS ChatService
+  → ai-service /v1/chat/completions
+  → build_chat
+  → model-gateway /v1/chat/completions
+  → 选定渠道上游
+  → SSE/JSON 原路返回
+```
+
+NestJS 强制以服务端保存的用户当前模型覆盖客户端 `model`，并注入 `X-Provider`、`X-Service-Key`、`X-User-Id`、`X-Username` 和 `X-Request-Id`。ai-service 负责：
+
+- 校验内部服务密钥；
+- 从 model-gateway 渠道接口刷新来源缓存；
+- 决定 `normal` 或 `agent` 链路；
+- 注入当前时间；
+- 规整联网搜索和思考模式开关；
+- 将展示轨用户/助手消息写入会话库；
+- 输出自定义 SSE 事件或 OpenAI 兼容 JSON。
+
+普通链不执行工具，但会复用服务端展示历史；前端在正常请求中只发送本轮新消息。
+
+### 3.3 Agent 链路
+
+```text
+resolve_route
+  → build_agent
+  → START → agent(model) ⇄ tools → END
+  → 自定义 SSE
+  → checkpoint + messages + approval 审计
+```
+
+路由优先级：
+
+1. 审批恢复强制走 Agent；
+2. 请求显式 `route_mode=normal|agent`、`tools` 或 `use_agent`；
+3. 全局 `ROUTE_MODE=normal|agent` 作为应急开关；
+4. `regenerate` 在 auto 下走普通链；
+5. auto 模式下先走 L0 规则；
+6. L0 双向信号冲突时调用 L1 小模型分类；
+7. L1 失败或输出不可解析时降级 Agent；
+8. 进入 Agent 后由模型第一次调用通过 `tool_calls` 自主决定是否实际用工具。
+
+Agent 具有：
+
+- `AGENT_RECURSION_LIMIT` 迭代上限；
+- `AGENT_HISTORY_TOKEN_BUDGET` 历史裁剪；
+- 悬空 tool call 修复；
+- Postgres `AsyncPostgresSaver` checkpoint；
+- SSE 工具开始/结束、思考、正文、审批、错误和完成事件；
+- 前端中止时尝试停止生成；
+- 会话所有权检查；
+- `regenerate` 的 checkpoint 时间旅行分叉。
+
+### 3.4 HITL 审批链路
+
+敏感写工具先调用 LangGraph `interrupt()`，把待执行动作和参数写入 `agent_approvals` 并下发 `approval_request`。前端审批卡可以：
+
+- 批准：从 checkpoint 恢复，执行真实业务写入；
+- 拒绝：不执行远端副作用；
+- 编辑参数后批准：以人工确认后的参数执行。
+
+审批表以 `interrupt.id` 作为主键，通过 `PENDING → EXECUTING` 原子认领防止并发/重复恢复；NestJS 最终仍执行部门、职级、职位名额等业务规则。当前已接入的内部写动作是团队成员职级/部门职位调整。
+
+### 3.5 管理端链路
+
+管理端不直接依赖下游服务：
+
+- `/nestjs/**`：NestJS 自身认证、用户、部门、职级、权限和审计；
+- `/api/**`：NestJS → model-gateway 管理接口；
+- `/v1/pe/**`、`/v1/cx/**`：NestJS → ai-service Prompt/Context 接口；
+- 路由调试：NestJS → ai-service `/v1/route/resolve`；
+- 模型调试：管理端调用 NestJS 代理的 `/api/invoke/chat`。
+
+生产部署可以只暴露 NestJS，但下游服务仍保留独立鉴权，不能把代理当成权限替代品。
+
+## 4. 前端功能模块
+
+### 4.1 业务对话端 `my-vue-app-ts`
+
+当前路由只有：
+
+- `/login`：登录；
+- `/`：Agent 主界面。
+
+主界面功能：
+
+- 新建、加载、重命名和删除会话；
+- 来源/模型列表和当前模型切换；
+- `auto / normal / agent` 路由模式；
+- 思考模式和联网搜索开关；
+- 多文件附件上传、预览、删除；
+- 文档文本、图片多模态消息；
+- 语音录制并调用 ASR 转写；
+- SSE 正文增量、思考增量、路由徽标、工具步骤、错误和中止状态；
+- HITL 审批卡片及交互式职级/理由填写；
+- 重新生成、重试和滚动消息导航；
+- Markdown 渲染。
+
+关键实现：[`useChat.ts`](my-vue-app-ts/src/view/AgentMode/composables/useChat.ts) 消费 `route`、`reasoning`、`tool_start`、`tool_end`、`approval_request`、`token`、`done` 等事件；前端代码明确只发送本轮新消息，历史由后端重建。
+
+实际边界：
+
+- 选择器允许 `.xls/.xlsx/.ppt/.pptx`，但 NestJS 文本提取只实现纯文本、PDF、DOCX；其他类型仅保留文件信息；
+- 附件上传走 NestJS `/v1/files/upload`，不是 ai-service `/v1/documents` 个人 RAG 入库；
+- 前端能力标记由模型名匹配环境变量，不能证明上游真实支持图片、文档或思考；
+- Agent 路径会忽略联网搜索字段，联网应由显式工具完成；
+- 没有独立的前端单元测试或 E2E 测试文件。
+
+### 4.2 管理端 `ServerManegeUI`
+
+当前页面：
+
+- Dashboard：调用量、Token、错误和趋势；
+- ModelInvoke：模型调试台；
+- RouteDebug：L0/L1 路由判断调试；
+- Channels：模型渠道、协议格式、模型列表和启停；
+- Users、Departments、Permissions：组织和权限；
+- Logs：调用日志；
+- Policies：限流/熔断策略；
+- Alerts：告警规则、告警记录和已读；
+- PromptTemplates、PromptMetrics：Prompt 版本与归因；
+- ContextEvents、ContextMetrics：检索事件、快照、评测和 Context 指标；
+- PersonalCenter：个人信息入口。
+
+前端路由权限主要用于菜单和页面导航，后端仍通过 NestJS、model-gateway 和 ai-service 逐层检查。管理端没有看到前端测试文件，package scripts 主要是 `dev/build/preview`。
+
+## 5. NestJS BFF 和业务权限
+
+### 5.1 模块职责
+
+| 模块 | 主要能力 |
+|---|---|
+| `auth` | 注册、登录、access/refresh JWT、JWT 策略、登录防爆破 |
+| `users` | 用户、部门、职级、部门职位、权限点、个人权限覆盖、可见成员、强制失效缓存 |
+| `chat` | Provider/Model 选择、OpenAI 兼容聊天代理、路由调试、SSE 转发 |
+| `conversations` | 代理 ai-service 会话 CRUD，确保服务 key 不到浏览器 |
+| `files` | 附件上传、文本提取、临时文件清理、对话删除联动删除 |
+| `asr` | 将语音转写请求代理到 ai-service |
+| `admin-proxy` | 代理 model-gateway `/api/**` 和 ai-service `/v1/pe|cx/**` |
+| `audit` / `logging` | 业务审计和 NestJS 运行日志批量落 MySQL |
+| `common` | Request ID、安全响应头、限流、熔断/并发控制、异常格式、上游客户端 |
+
+### 5.2 主要 API 面
+
+- `/auth/register`、`/auth/login`、`/auth/refresh`、`/auth/me`；
+- `/v1/providers`、`/v1/providers/current`、`/v1/models`、`/v1/models/current`；
+- `/v1/chat/completions`；
+- `/v1/route/resolve`；
+- `/v1/conversations` 及其详情、消息、重命名、删除；
+- `/v1/files/upload`、`/v1/files/delete`；
+- `/v1/asr/transcribe`；
+- `/v1/users`、`/v1/departments`、`/v1/job-levels`、`/v1/perm-config`、`/v1/audit-logs`；
+- `/internal/auth/context`：供 ai-service/model-gateway 获取权限快照。
+
+### 5.3 权限模型
+
+当前权限点包括：
+
+- `dept:member`：部门成员管理；
+- `dept:info`：部门信息维护；
+- `dept:knowledge`：部门知识库管理；
+- `log:view`：调用日志；
+- `policy:manage`：限流熔断策略；
+- `prompt:view` / `prompt:manage`：Prompt 监控/变更；
+- `ctx:view`：Context 监控。
+
+普通用户的有效权限按“个人逐项覆盖优先，否则继承职级绑定”计算；超级管理员全通。组织写操作还受部门子树、上下级职级和职位名额规则约束。
+
+NestJS 全局中间件/守卫提供：
+
+- CORS 白名单；
+- 安全响应头；
+- 全局请求限流；
+- Request ID；
+- 统一错误格式；
+- 生产密钥占位符启动校验；
+- 客户端断开和上游超时取消。
+
+## 6. ai-service AI 编排模块
+
+### 6.1 模块地图
+
+| 模块 | 能力 |
+|---|---|
+| `main.py` | FastAPI 入口、聊天分流、会话 CRUD、文档、RAG Search、ASR |
+| `agent/router.py` | L0 规则、L1 分类、L2 工具自决、全局回滚 |
+| `agent/loop.py` | 手写 LangGraph ReAct、checkpoint、历史裁剪和快照 |
+| `agent/stream.py` | 将 LangGraph 事件转换为前端自定义 SSE |
+| `agent/client.py` | OpenAI 兼容模型客户端，注入渠道/用户/请求 ID |
+| `agent/assembly.py` | 基础工具、RAG、团队工具、外部 KB、MCP 动态装配 |
+| `agent/preprocess.py` | 时间注入、搜索和思考开关规整 |
+| `tools/base.py` | 天气、计算器、时间、公交线路 |
+| `tools/rag.py` | 内嵌个人文档检索工具 `search_docs` |
+| `tools/team_member.py` | 团队查询和 HITL 职级/部门职位调整 |
+| `tools/external_kb.py` | Java 内部 KB、公共 Python KB 工具 |
+| `mcpext/` | MCP 发现、缓存、身份头、审批垫片和审计 |
+| `persistence/` | 展示消息、审批状态、恢复防重 |
+| `providers/` | model-gateway 渠道元数据缓存和环境兜底 |
+| `prompteng/` | Prompt 模板生命周期、版本、缓存、使用归因 |
+| `contexteng/` | 检索事件、Context 快照、评测、策略和指标 |
+| `core/` | DB、RAG DB、内部鉴权、权限快照、密钥 |
+
+### 6.2 基础和可选工具
+
+始终可装配的基础工具：
+
+- 天气：默认 `wttr.in`，支持通过 `external_tool` 表替换地址；
+- 计算器：AST 白名单解析，不执行任意 Python；
+- 当前时间；
+- 公交/地铁线路：依赖 `external_tool` 表的高德配置。
+
+按配置装配的工具：
+
+- `search_docs`：当前用户自己的内嵌 RAG；
+- `search_internal_knowledge`：Java rag-service；
+- `search_public_knowledge`：外部 Python RAG；
+- `query_team_members`：根据 NestJS 可见范围查询成员；
+- `adjust_team_member`：人工审批后调用 NestJS 业务更新；
+- `MCP_SERVERS` 中发现的第三方工具。
+
+MCP 具有：单 Server 超时、并发发现、LRU/TTL 缓存、fail-soft、跨 Server 重名别名、用户身份头、写工具审批垫片和脱敏调用审计。内部工具不经 MCP，避免 HITL checkpoint 跨进程问题。
+
+### 6.3 SSE 事件协议
+
+核心事件包括：
+
+- `route`：实际链路和决策层；
+- `reasoning`：思考内容；
+- `tool_start` / `tool_end`：工具步骤；
+- `approval_request`：HITL 待审批动作；
+- `token`：正文增量；
+- `error`：可读错误；
+- `done`：一轮完成；
+- 末尾兼容 `data: [DONE]`。
+
+### 6.4 管理 API
+
+Prompt 端点：`/v1/pe/templates`、版本列表、创建版本、activate、disable、删除、指标概览和装配记录。
+
+Context 端点：
+
+- `/v1/cx/retrieval/events`；
+- `/v1/cx/snapshots`；
+- `/v1/cx/tool-calls`；
+- `/v1/cx/approvals`；
+- `/v1/cx/metrics/overview`、`trends`；
+- `/v1/cx/eval-cases`、回收、运行评测；
+- `/v1/cx/strategy`；
+- `/v1/cx/metrics/report`：服务密钥专用评测上报。
+
+观测采用 fail-soft：后台落库失败不阻断主链路，快照和事件使用独立 session，部分写入异步化。
+
+## 7. 三套 RAG 能力
+
+### 7.1 ai-service 内嵌个人 RAG
+
+入口：`POST /v1/documents`、`POST /v1/rag/search`、`POST /v1/documents/rebuild`，以及 Agent `search_docs`。
+
+流程：
+
+```text
+上传 PDF/DOCX/文本
+  → 文本提取
+  → chunk size/overlap 切分
+  → model-gateway Embedding
+  → PG ai_rag documents/chunks
+  → pgvector 余弦 + BM25
+  → RRF 融合
+  → 按 user_id 隔离
+```
+
+默认：PostgreSQL + pgvector，`documents` 和 `chunks` 同库事务，chunk 向量 HNSW 余弦索引。检索策略由 Context 工程内存对象维护，可热更新；改变切分参数后需要 rebuild。
+
+限制：
+
+- 默认原文件保存在 `UPLOAD_DIR`，数据库只存元数据和 chunk；
+- 单文件、文本字符和用户文档数量有环境变量上限；
+- rebuild 是同步批处理，文档较多时会占用请求；
+- token/Context 部分仍使用经验估算而非真实 tokenizer；
+- MySQL JSON 全表扫描仅是旧回滚路径，不是当前默认。
+
+### 7.2 独立 Java rag-service
+
+实际 API：
+
+- `POST/GET/DELETE /api/rag/kbs`：知识库 CRUD；
+- `POST/GET/DELETE /api/rag/kbs/{kbId}/documents`：PDF 文档；
+- `POST /api/rag/search`：只返回片段，供 ai-service Agent 使用；
+- `POST /api/rag/kbs/{kbId}/chat`：独立非流式 RAG 问答并返回 references。
+
+流程：PDFBox 提取 → 句子边界/重叠切分 → model-gateway Embedding → `document_chunks`/内存向量 → L2 距离排序 → 拼 Prompt → model-gateway Chat。
+
+实际边界：
+
+- 只实现 PDF，不支持 DOCX、Excel、PPT、OCR；
+- 以知识库 `ownerUserId` 做创建者隔离，不是部门共享权限；
+- Java 检索是纯向量 L2，不是 ai-service 的 BM25/RRF，也没有代码证据表明已接入 Rerank；
+- 上传、Embedding、入库和问答都是同步请求，没有后台任务、进度查询或流式 Java RAG Chat；
+- `pageCount` 当前实际硬编码为 1；
+- pgvector profile 才是持久化部署，默认 H2/内存向量重启丢数据。
+
+### 7.3 公共 Python RAG
+
+它不在本仓库核心服务中。ai-service 通过统一契约 `POST /api/rag/search` 调用，约定返回 `data[]` 片段，并由客户端限制最大命中条数和总字符数。只有配置 `PUBLIC_KB_BASE_URL` 时才装配工具。
+
+## 8. model-gateway 模型治理
+
+### 8.1 对外接口
+
+内部 OpenAI 兼容接口：
+
+- `POST /v1/chat/completions`：JSON/SSE；
+- `POST /v1/embeddings`；
+- `GET /v1/models`。
+
+管理接口：
+
+- `/api/channels`：渠道 CRUD、启停、格式、获取上游模型；
+- `/api/policies`：限流/熔断策略和熔断状态；
+- `/api/invoke/chat`：管理端调试；
+- `/api/logs`：调用日志；
+- `/api/stats/overview`、`realtime`：统计看板；
+- `/api/alerts/rules`、`records`：告警规则和记录；
+- `/api/auth/me`、`/api/users`：管理面只读身份数据。
+
+### 8.2 调用分层
+
+```text
+access
+  → routing
+  → adapter
+  → client
+  ↘ metering
+```
+
+- `access`：参数、全局/用户/渠道 QPM、日配额；
+- `routing`：显式渠道、模型匹配、priority、熔断过滤、Fallback 候选；
+- `adapter`：厂商请求/响应/SSE/错误/usage 归一化；
+- `client`：认证、连接超时、读取超时、HTTP/SSE I/O；
+- `metering`：TPM 预扣、成功结算、失败退还、成本快照、`invoke_logs`。
+
+当前实际注册的协议适配器只有 `openai`，因此 `provider` 字段可以表达多种来源名称，但不能据此认为 Anthropic/Gemini 原生协议已接入。多模态内容主要是 OpenAI JSON 透传，真实能力由上游模型决定。
+
+### 8.3 限流、熔断和故障转移
+
+- 全局/用户 QPM：每个客户端请求入口扣一次；
+- 渠道 QPM：每个真实渠道尝试单独扣；
+- TPM：按估算预扣，成功按真实 usage 多退少补，失败释放；
+- 用户日 token 配额：默认关闭；
+- Redis 开启时多实例共享，故障时按组件降级本地或放行；
+- Fallback 默认最多主渠道加一个备渠道；
+- 连接/超时、408、429、部分 5xx 才重试；业务 4xx、401、403 不切换；
+- 流式响应在正文输出前可切换，已经输出正文后不跨渠道重放；
+- 每次实际尝试单独写调用日志，便于查看 primary → backup。
+
+### 8.4 身份和密钥
+
+- `/v1/**`：service key；用户头仅用于用户维度限流和计量，不代表权限；
+- `/api/**`：校验 NestJS 签发的 JWT，并向 NestJS 获取权限快照；
+- 上游渠道密钥只应保存在 `channels` 表/网关侧；
+- 支持 Bearer、`x-api-key`、Azure `api-key`、query 和 none 等认证模式；
+- AES-GCM 加密依赖显式配置主密钥，未配置时仍可能明文存储并告警；
+- ASR 是例外：ai-service 通过渠道内部接口取 DashScope key 后由 SDK 直连，不经过模型网关的限流、熔断和调用计量。
+
+## 9. 数据架构和所有权
+
+| 存储 | 主要表/数据 | 所有者和用途 |
+|---|---|---|
+| MySQL `ai_agent` | `users`、`departments`、`job_levels`、权限绑定、`audit_logs` | NestJS 业务和权限权威 |
+| MySQL `ai_agent` | `conversations`、`messages`、`agent_approvals` | ai-service 展示轨和审批审计 |
+| MySQL `ai_agent` | `pe_*`、`cx_*`、`external_tool` | Prompt/Context/外部工具配置 |
+| MySQL `ai_agent` | `channels`、`policies`、`invoke_logs`、告警表 | model-gateway 模型治理和计量 |
+| MySQL `ai_agent` | `log_nestjs`、`log_ai_service`、`log_model_gateway` | 三个后端运行日志，不能和调用计量混淆 |
+| PG `ai_rag` | `documents`、`chunks` | ai-service 个人文档向量 |
+| PG `ai_checkpoints` | LangGraph checkpoints/blobs/writes | Agent 推理状态、HITL、regenerate |
+| PG `rag_db` | `knowledge_bases`、`documents`、`document_chunks` | 独立 Java RAG |
+| Redis | 防爆破、限流、熔断、日配额、部分缓存 | 共享治理状态，非业务权威 |
+| 文件系统 | `UPLOAD_DIR` 原文件、NestJS 聊天附件 | 运行时文件，非对象存储 |
+
+虽然多个服务共用 MySQL 物理库，但逻辑表所有权不同；跨服务的用户/权限数据优先通过内部 API 获取，不应继续扩大跨库直读。
+
+### 9.1 会话双轨
+
+```text
+PG ai_checkpoints：推理轨权威
+  完整 LangGraph 消息、tool 中间态、interrupt、分叉 checkpoint
+
+MySQL messages：展示轨权威
+  用户/助手文本、附件、route flags、错误/中止状态
+
+MySQL agent_approvals：审批并发/审计权威
+  PENDING → EXECUTING → SUCCEEDED/REJECTED/FAILED
+```
+
+普通链从展示轨重建历史，Agent 从 checkpoint 恢复；发现展示轨用户消息数和 checkpoint human 数不一致时，以展示轨为准重建 checkpoint。
+
+## 10. 安全、稳定性和可运维能力
+
+### 已有能力
+
+- JWT access/refresh 类型区分、密码修改后旧 JWT 失效；
+- 全局认证守卫和权限守卫；
+- 内部 service key 与用户 JWT 分离；
+- service key 可通过分级映射配置；
+- 登录防爆破；
+- 请求 ID 从 NestJS 贯穿 ai-service 到 model-gateway `invoke_logs`；
+- 全局限流、上游超时、客户端断开取消；
+- Agent 递归上限、历史预算、上传限制、外部 KB 注入长度限制；
+- 观测失败不阻断主业务；
+- model-gateway Fallback、熔断和 TPM 预扣结算；
+- Java 模型渠道密钥和外部工具密钥具备 AES-GCM 设计；
+- Java/ NestJS 有 DB 依赖健康检查和优雅停机配置。
+
+### 当前应优先处理的风险和缺口
+
+1. **NestJS 当前类型检查不通过**：工作树新增 [`token-store.ts`](NestJS/src/auth/token-store.ts:125) 在 `LocalTokenStore.registerRefresh` 调用 `Map.set` 时传了三个参数，`tsc --noEmit` 报 `TS2554`。这会阻断 NestJS 的可靠构建。
+2. **Token store 设计尚未接入认证流程**：`tokenStoreFactory` 只在 [`token-store.ts`](NestJS/src/auth/token-store.ts:332) 导出，没有被 `AuthService` 使用；当前 refresh 仍直接验签并重新签发，未执行 refresh rotation、重放检测、access 黑名单或登出吊销。设计文档和实际能力不一致。
+3. **渠道 API Key 已确认存在明文返回路径**：[`ChannelController`](model-gateway/src/main/java/com/v3agent/gateway/repo/ChannelController.java:28) 的普通登录用户可读列表直接返回 `ChannelEntity`，而 `ChannelService.listAll()` 会先解密 `apiKey`；实体包含 `apiKey` 字段。应立即改为脱敏响应 DTO，不能依赖前端隐藏字段。
+4. **Context 管理接口粒度偏宽**：[`contexteng/api.py`](ai-service/app/contexteng/api.py:24) 整组路由只要求 `ctx:view`，新增/回收评测用例、运行评测和修改检索策略没有单独管理权限；菜单权限不能替代后端接口权限。
+5. **知识库配置名不一致**：[`ai-service/.env.example`](ai-service/.env.example:32) 仍列 `RAG_SERVICE_BASE_URL/RAG_SERVICE_KEY`，但当前装配代码读取 `INTERNAL_KB_BASE_URL/INTERNAL_KB_SERVICE_KEY`。按模板配置可能导致 Java 内部 KB 工具根本不挂载。
+6. **Java RAG 文档与实现默认值不一致**：README 的向量维度、模型和默认存储与实际 `application.yml`/实体列不完全一致；默认 H2/内存模式重启丢数据，生产必须明确启用 pgvector profile 并统一 1024 维口径。
+7. **Java RAG JWT 语义需要统一**：NestJS 的 JWT 策略拒绝 refresh token，Java RAG 的 JWT 工具只校验签名/过期，未同样检查 token type，存在跨服务凭证语义不一致。
+8. **生产数据库变更管理不足**：NestJS 开发默认 `synchronize=true`，Java MySQL profile 仍为 `ddl-auto=update`；生产应使用正式 migration，避免多个服务自动修改共享库。
+9. **model-gateway 适配能力容易被 UI 误读**：当前真正注册的上游适配器只有 OpenAI compatible；原生 Anthropic/Gemini、Rerank 等不能仅凭字段或文档认为已支持。
+10. **`supportsTools` 元数据未形成强约束**：ai-service 注册表读取 `supports_tools`，但 Agent 装配本身仍按配置绑定工具；需要明确不支持 tool call 的渠道是禁止 Agent、降级普通链，还是由上游自行报错。
+11. **RAG/模型调用集成测试不足**：缺少真实 MySQL、PostgreSQL/pgvector、Redis、Spring 上下文、Controller、完整 SSE、Embedding fallback、密钥脱敏和跨服务权限的自动化验证。
+12. **可观测性仍以数据库日志为主**：当前没有看到 Prometheus/Micrometer 统一指标链路；告警主要在管理端展示，v1 没有邮件、Webhook 等外部通知；Java RAG 没有同等完整的健康和指标面。
+13. **唯一模型出口受故障回退配置影响**：ai-service 的 `MODEL_STRICT_GATEWAY=true` 可以禁止渠道元数据故障时环境变量直连，但 NestJS `ChatService.getProviders()` 在读取网关渠道失败时仍回退环境变量 Provider；两层策略不等价，生产应统一 fail-closed/fail-open 语义。
+
+## 11. eval 评测能力
+
+`eval` 不占端口，直接挂载 ai-service harness，保证评测使用和线上相同的 Agent/检索装配：
+
+| 套件 | 内容 |
+|---|---|
+| `tool_selection` | 工具选择序列和准确率 |
+| `e2e` | 多轮上下文、工具流程、审批恢复 |
+| `quality` | LLM 裁判按 rubric 评分 |
+| `regression` | 直答路径和 Prompt 回归 |
+| `retrieval` | Recall@K、Precision@K、零结果率 |
+
+评测结果可保存 JSON 报告，也可以写入 `cx_metrics_daily` / `pe_metrics_daily`。其中 retrieval 测的是 ai-service 内嵌 `search_chunks()`，不是 Java rag-service 的向量检索。
+
+## 12. 部署和运行前置条件
+
+标准本地链路需要：
+
+- Node.js 20+、npm；
+- Python 3.11+ 和 ai-service `.venv`；
+- JDK 21、Maven 3.9+；
+- MySQL 8，数据库 `ai_agent`；
+- PostgreSQL + pgvector，当前启动脚本使用 host `5433`；
+- Redis 6379，生产多实例建议打开 Redis 治理状态；
+- 可达的模型渠道；
+- Java RAG profile 和 ai-service checkpoint/RAG 数据库必须按部署模式配置。
+
+一键启动脚本大致顺序：启动 Redis/MySQL/pgvector → 清理残留端口/进程 → 启动 ai-service → NestJS → 两个前端 → model-gateway → rag-service。
+
+关键配置链：
+
+- NestJS `NESTJS_SERVICE_KEY` 与 ai-service 内部 key 对齐；
+- model-gateway `GATEWAY_SERVICE_KEY`/分级 key 与调用方对齐；
+- NestJS、model-gateway、rag-service JWT secret 需要明确共享关系；
+- model-gateway 渠道真实 `baseUrl/apiKey` 只放渠道表；
+- `MODEL_STRICT_GATEWAY=true` 才能避免渠道元数据异常时环境变量直连绕过治理；
+- 个人 RAG 和 Agent checkpoint 都依赖 PostgreSQL，不应把 ai-service 的 SQLite fallback 当生产方案。
+
+## 13. 本次验证结果
+
+本次只读核验没有启动业务服务、没有调用真实模型、没有修改原有源代码。
+
+### 通过
+
+- `my-vue-app-ts`：`vue-tsc --noEmit`，app/node 配置均通过；
+- `ServerManegeUI`：`vue-tsc --noEmit` 通过；
+- `ai-service` 和 `eval`：Python `compileall` 通过；
+- `test_approval_store.py`：审批原子认领、去重、过期、属主隔离通过；
+- `test_mcpext_registry.py`：LRU、重名别名、别名执行通过；
+- `test_mcpext.py`：首次测试工具发现超时，后续串行复跑通过；工具发现、身份头、缓存、审批拒绝/批准/EDIT 全部通过；
+- `model-gateway`：`mvn -o verify` 成功，17 个可执行单元/本地 HTTP 测试通过；Redis 集成测试因本机 Redis 不可用没有执行实际断言；
+- `rag-service`：`mvn -o verify` 成功，`TextSplitterTest` 7 个测试通过。
+
+### 未通过或未覆盖
+
+- NestJS `tsc --noEmit`：失败于 `token-store.ts:125` 的 `Map.set` 参数错误；
+- 没有运行真实 MySQL/PostgreSQL/Redis 组合下的服务启动和端到端请求；
+- 没有验证真实上游模型、流式断连、渠道 Fallback、真实 pgvector 检索和跨服务 JWT；
+- 前端没有发现自动化测试文件；
+- CI 当前覆盖 NestJS 类型检查、ai-service 编译、eval 编译和 model-gateway verify，没有覆盖两个前端、rag-service、真实基础设施和完整 E2E。
+
+## 14. 建议实施顺序
+
+### P0：先恢复可构建和凭证边界
+
+1. 修复 `token-store.ts` 类型错误；
+2. 决定 token store 是正式启用还是删除未接线设计；若启用，接通 refresh rotation、重放检测、登出和强制下线；
+3. 为 `ChannelEntity` 增加脱敏响应 DTO，禁止任何管理列表/写入响应返回 API Key；
+4. 统一 Java RAG 和 ai-service 的 access/refresh token type 校验。
+
+### P1：统一配置和权限
+
+1. 对齐 `INTERNAL_KB_*`、`RAG_SERVICE_*`、`PUBLIC_KB_*` 命名，并由启动检查验证必需配置；
+2. 将 Context 写操作拆分为独立权限，例如 `ctx:manage` 或 `ctx:eval`；
+3. 明确 `supportsTools` 的策略并在 Agent 装配/模型选择处强制执行；
+4. 统一 Java RAG README、application profile、向量维度和启动脚本口径。
+
+### P1：建立真实集成验证
+
+1. 添加 NestJS + MySQL 的鉴权/权限/代理 E2E；
+2. 添加 ai-service + PostgreSQL checkpoint/RAG 的会话、审批、regenerate 测试；
+3. 添加 model-gateway + Redis/MySQL 的限流、熔断、Fallback、计量测试；
+4. 添加 rag-service + pgvector 的上传、隔离、检索、删除级联测试；
+5. 在 CI 中加入两个前端 build、rag-service verify 和最小跨服务 smoke test。
+
+### P2：产品和运维增强
+
+1. Java RAG 改为异步入库、进度查询、文件限制和真实页数；
+2. 统一对象存储/文件生命周期，避免本地磁盘成为单点；
+3. 增加 Prometheus/Micrometer、trace/span 和外部告警通知；
+4. 为检索增加 Hybrid/Rerank 评测口径，分别覆盖 ai-service RAG 和 Java RAG；
+5. 完善前端测试和关键链路 Playwright E2E。
+
+## 15. 最终能力判断
+
+**已经具备的核心产品能力**：登录与组织权限、模型渠道治理、OpenAI 兼容聊天、流式 Agent、基础工具、MCP、HITL、会话持久化、个人 RAG、独立 PDF 知识库、Prompt/Context 管理、调用计量和离线评测。
+
+**有条件具备的能力**：联网搜索、思考模式、图片/文档多模态、团队成员工具、Java/公共知识库、Redis 多实例一致性、ASR，均受模型、外部服务、配置或基础设施影响。
+
+**当前不能按“已完成”宣称的能力**：原生 Anthropic/Gemini 协议、完整 Rerank、生产级数据库 migration、完整 token 撤销/rotation、完整端到端测试、前端自动化测试、Java RAG 流式问答和外部告警通知。
+
+项目的主干设计是清晰的，尤其是 NestJS 权限权威、ai-service 编排、model-gateway 治理和 RAG 分层边界；下一步应优先处理凭证返回、未接线 token store、配置漂移和真实集成测试，这些问题比继续增加工具数量更直接影响上线可靠性。

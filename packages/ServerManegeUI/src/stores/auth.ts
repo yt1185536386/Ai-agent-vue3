@@ -18,6 +18,7 @@ export interface SafeUser {
 export const useAuthStore = defineStore('auth', {
   state: () => ({
     token: localStorage.getItem('gw_token') || '',
+    refreshToken: localStorage.getItem('gw_refresh_token') || '',
     user: JSON.parse(localStorage.getItem('gw_user') || 'null') as SafeUser | null,
     /** 有效权限码(个人绑定逐项覆盖职级绑定);null = 尚未拉取 */
     codes: JSON.parse(localStorage.getItem('gw_codes') || 'null') as string[] | null,
@@ -29,13 +30,26 @@ export const useAuthStore = defineStore('auth', {
       !!s.user?.isSuperAdmin || (s.codes?.includes(code) ?? false),
   },
   actions: {
-    setSession(token: string, user: SafeUser) {
+    setSession(token: string, user: SafeUser, refreshToken?: string) {
       this.token = token
       this.user = user
       this.codes = null
       localStorage.setItem('gw_token', token)
       localStorage.setItem('gw_user', JSON.stringify(user))
+      if (refreshToken) {
+        this.refreshToken = refreshToken
+        localStorage.setItem('gw_refresh_token', refreshToken)
+      }
       localStorage.removeItem('gw_codes')
+    },
+    /** 登录/刷新后写回新 token(滑动续期) */
+    setTokens(token: string, refreshToken?: string) {
+      this.token = token
+      localStorage.setItem('gw_token', token)
+      if (refreshToken) {
+        this.refreshToken = refreshToken
+        localStorage.setItem('gw_refresh_token', refreshToken)
+      }
     },
     setCodes(codes: string[]) {
       this.codes = codes
@@ -48,9 +62,11 @@ export const useAuthStore = defineStore('auth', {
     },
     logout() {
       this.token = ''
+      this.refreshToken = ''
       this.user = null
       this.codes = null
       localStorage.removeItem('gw_token')
+      localStorage.removeItem('gw_refresh_token')
       localStorage.removeItem('gw_user')
       localStorage.removeItem('gw_codes')
     },

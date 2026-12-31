@@ -6,15 +6,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
 import { AuthGuard } from '@nestjs/passport';
-import { timingSafeEqual } from 'crypto';
 import { IS_PUBLIC_KEY } from './public.decorator';
-
-/** 常量时间字符串比较,避免逐字符比较的时序侧信道 */
-function safeEqual(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
-}
+import { matchInternalService } from './internal-keys';
 
 @Injectable()
 export class JwtAuthGuard extends AuthGuard('jwt') {
@@ -33,19 +26,16 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     if (isPublic) {
       return true;
     }
-    // 内部服务(ai-service)模拟身份调用:共享密钥 + X-User-Id,
-    // 跳过 JWT,由 PermissionGuard 从 DB 加载该用户并做权限校验
+    // 内部服务(ai-service/gateway)模拟身份调用:分级密钥(INTERNAL_SERVICE_KEYS)
+    // 或旧 NESTJS_SERVICE_KEY + X-User-Id,跳过 JWT,
+    // 由 PermissionGuard 从 DB 加载该用户并做权限校验
     const req = context.switchToHttp().getRequest();
     const serviceKey = req.headers['x-service-key'];
     const impersonateId = req.headers['x-user-id'];
-    const configured = this.config.get<string>('NESTJS_SERVICE_KEY');
     if (
-      configured &&
-      typeof serviceKey === 'string' &&
-      serviceKey &&
       typeof impersonateId === 'string' &&
       impersonateId &&
-      safeEqual(serviceKey, configured)
+      matchInternalService(serviceKey, this.config)
     ) {
       req.user = { userId: impersonateId, username: '' };
       // 标记服务密钥调用:X-HITL 审批标记等仅供内部服务使用的头以此为准,

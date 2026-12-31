@@ -1,5 +1,6 @@
 package com.v3agent.gateway.ratelimit;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -42,5 +43,26 @@ public class RedisStoresConfig {
     @ConditionalOnProperty(name = "gateway.redis.enabled", havingValue = "false", matchIfMissing = true)
     public CircuitStore localCircuitStore() {
         return new LocalCircuitStore();
+    }
+
+    // ---- 日配额计数(同样按 redis.enabled 切换单/多实例语义) ----
+
+    @Bean
+    @ConditionalOnProperty(name = "gateway.redis.enabled", havingValue = "true")
+    public QuotaStore redisQuotaStore(RedisConnectionFactory factory) {
+        return new RedisQuotaStore(new StringRedisTemplate(factory));
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "gateway.redis.enabled", havingValue = "false", matchIfMissing = true)
+    public QuotaStore localQuotaStore() {
+        return new LocalQuotaStore();
+    }
+
+    /** 用户级日 token 预算(存储按上方 QuotaStore 装配,单/多实例透明) */
+    @Bean
+    public DailyQuota dailyQuota(QuotaStore quotaStore,
+                                 @Value("${gateway.quota.daily-tokens-per-user:0}") long limit) {
+        return new DailyQuota(limit, quotaStore);
     }
 }

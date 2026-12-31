@@ -156,8 +156,7 @@
       width="520px"
     >
       <div class="fetch-summary">
-        从 <code>{{ fetchChannel?.baseUrl }}/models</code> 获取到
-        {{ fetchedModels.length }} 个模型
+        从当前渠道获取到 {{ fetchedModels.length }} 个模型
       </div>
       <div class="fetch-models">
         <el-check-tag
@@ -207,15 +206,15 @@ const providers = [
   "ollama",
   "other",
 ];
-/** 上游接口格式(决定请求协议约定;当前转发均为 OpenAI 兼容) */
-const UPSTREAM_FORMATS = [
-  { value: "openai", label: "openai(OpenAI 兼容)" },
-  { value: "azure", label: "azure(Azure OpenAI)" },
-  { value: "anthropic", label: "anthropic" },
-  { value: "gemini", label: "gemini" },
-  { value: "ollama", label: "ollama" },
-  { value: "other", label: "other" },
-];
+/** 上游接口格式由后端适配器注册表提供,不展示尚未实现的协议。 */
+const UPSTREAM_FORMATS = ref([{ value: "openai", label: "openai(OpenAI 兼容)" }]);
+const FORMAT_LABELS: Record<string, string> = {
+  openai: "openai(OpenAI 兼容)",
+  azure: "azure(Azure OpenAI)",
+  anthropic: "anthropic(Anthropic Messages)",
+  gemini: "gemini(Google Gemini)",
+  ollama: "ollama(Ollama)",
+};
 /** 上游认证字段(API Key 放在请求的哪个位置) */
 const AUTH_TYPES = [
   { value: "bearer", label: "Authorization: Bearer(OpenAI 默认)" },
@@ -282,12 +281,26 @@ async function load() {
   }
 }
 
+async function loadFormats() {
+  const { data } = await channelApi.formats();
+  UPSTREAM_FORMATS.value = data.data.map((value) => ({
+    value,
+    label: FORMAT_LABELS[value] || value,
+  }));
+}
+
 function openEdit(ch?: Channel) {
   form.id = ch?.id || "";
   form.name = ch?.name || "";
   form.channelKey = ch?.channelKey || "";
   form.provider = ch?.provider || "openai";
   form.upstreamFormat = ch?.upstreamFormat || "openai";
+  if (!UPSTREAM_FORMATS.value.some((f) => f.value === form.upstreamFormat)) {
+    UPSTREAM_FORMATS.value.push({
+      value: form.upstreamFormat,
+      label: `${form.upstreamFormat}(未安装适配器)`,
+    });
+  }
   form.authType = ch?.authType || "bearer";
   form.baseUrl = ch?.baseUrl || "";
   form.apiKey = ch?.apiKey || "";
@@ -306,6 +319,7 @@ async function fetchIntoForm() {
       baseUrl: form.baseUrl,
       apiKey: form.apiKey,
       authType: form.authType,
+      upstreamFormat: form.upstreamFormat,
     });
     // 并集回填:已手输的模型保留,新拉到的追加
     form.models = [...new Set([...form.models, ...data.data])];
@@ -323,6 +337,7 @@ async function openFetchResult(ch: Channel) {
       baseUrl: ch.baseUrl,
       apiKey: ch.apiKey,
       authType: ch.authType,
+      upstreamFormat: ch.upstreamFormat,
     });
     fetchChannel.value = ch;
     fetchedModels.value = data.data;
@@ -390,7 +405,9 @@ async function remove(ch: Channel) {
   load();
 }
 
-onMounted(load);
+onMounted(async () => {
+  await Promise.all([load(), loadFormats()]);
+});
 </script>
 
 <style scoped>

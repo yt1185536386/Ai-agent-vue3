@@ -36,4 +36,8 @@ public class BizException extends RuntimeException {
     public static BizException circuitOpen(String message) {
         return new BizException(503, 503, message);
     }
+
+    public static BizException serviceUnavailable(String message) {
+        return new BizException(503, 503, message);
+    }
 }

@@ -15,7 +15,9 @@ import java.util.Set;
 
 /**
  * 内部服务鉴权拦截器(/v1/** OpenAI 兼容入口):
- * 校验 X-Service-Key(与 NestJS↔ai-service 同款内部密钥),
+ * 校验 X-Service-Key(服务密钥分级: gateway.accepted-service-keys 为
+ * {"ai-service":"K1","nestjs":"K2"} 映射,每个调用方持独立密钥,
+ * 泄露一把只暴露该服务的调用面;未配置时回退 gateway.service-key 单密钥),
  * 用户身份由调用方经 X-User-Id / X-Username 透传,仅作限流/计量维度,
  * 本网关不再对用户做权限判断(用户权限权威在 NestJS 业务网关)。
  */
@@ -23,15 +25,44 @@ import java.util.Set;
 public class ServiceKeyInterceptor implements HandlerInterceptor {
 
     private final String serviceKey;
+    private final java.util.Map<String, String> acceptedKeys;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
-    public ServiceKeyInterceptor(@Value("${gateway.service-key:}") String serviceKey) {
+    public ServiceKeyInterceptor(@Value("${gateway.service-key:}") String serviceKey,
+                                 @Value("${gateway.accepted-service-keys:}") String acceptedKeysJson) {
         this.serviceKey = serviceKey;
+        this.acceptedKeys = parseKeys(acceptedKeysJson);
+    }
+
+    /** 解析分级密钥映射;解析失败降级为空映射(不影响旧单密钥路径) */
+    private java.util.Map<String, String> parseKeys(String json) {
+        if (json == null || json.isBlank()) {
+            return java.util.Map.of();
+        }
+        try {
+            java.util.Map<String, String> map = objectMapper.readValue(json,
+                    new com.fasterxml.jackson.core.type.TypeReference<>() {});
+            map.values().removeIf(v -> v == null || v.isBlank());
+            return map;
+        } catch (Exception e) {
+            return java.util.Map.of();
+        }
+    }
+
+    private boolean keyMatches(String key) {
+        if (key == null || key.isBlank()) {
+            return false;
+        }
+        // 配置了分级密钥后只接受分级密钥;旧共享密钥仅是未配置分级映射时的兼容路径。
+        if (!acceptedKeys.isEmpty()) {
+            return acceptedKeys.values().stream().anyMatch(k -> constantTimeEquals(k, key));
+        }
+        return !serviceKey.isBlank() && constantTimeEquals(serviceKey, key);
     }
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws IOException {
-        if (serviceKey.isBlank()) {
+        if (serviceKey.isBlank() && acceptedKeys.isEmpty()) {
             writeError(response, 500, "服务未配置 gateway.service-key,无法安全接收内部调用");
             return false;
         }
@@ -44,7 +75,7 @@ public class ServiceKeyInterceptor implements HandlerInterceptor {
                 key = auth.substring(7);
             }
         }
-        if (!constantTimeEquals(serviceKey, key)) {
+        if (!keyMatches(key)) {
             writeError(response, 401, "Invalid service key");
             return false;
         }
